@@ -25,6 +25,14 @@ const (
 	AVPHostIPAddress       uint32 = 257
 	AVPAuthApplicationID   uint32 = 258
 	AVPVendorSpecificAppID uint32 = 260
+	AVPAcctApplicationID   uint32 = 259
+	AVPSupportedVendorID   uint32 = 265
+	AVPFirmwareRevision    uint32 = 267
+	AVPDisconnectCause     uint32 = 273
+	AVPFailedAVP           uint32 = 279
+	AVPErrorMessage        uint32 = 281
+	AVPRouteRecord         uint32 = 282
+	AVPErrorReportingHost  uint32 = 294
 	AVPSessionID           uint32 = 263
 	AVPOriginHost          uint32 = 264
 	AVPVendorID            uint32 = 266
@@ -44,5 +52,16 @@ const (
 	// Result codes.
 	ResultSuccess         uint32 = 2001
 	ResultUnableToDeliver uint32 = 3002
+	ResultRealmNotServed  uint32 = 3003
+	ResultTooBusy         uint32 = 3004
+	ResultLoopDetected    uint32 = 3005
 	ResultUnknownPeer     uint32 = 3010
+	ResultNoCommonApp     uint32 = 5010
+	ResultMissingAVP      uint32 = 5005
+	ResultUnableToComply  uint32 = 5012
+
+	// Disconnect-Cause values (RFC 6733 §5.4.3).
+	DisconnectRebooting       uint32 = 0
+	DisconnectBusy            uint32 = 1
+	DisconnectDoNotWantToTalk uint32 = 2
 )
