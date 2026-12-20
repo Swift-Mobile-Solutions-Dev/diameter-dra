@@ -16,6 +16,7 @@ import (
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/admin"
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/config"
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/peer"
+	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/router"
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/server"
 	core "github.com/Swift-Mobile-Solutions-Dev/roaming-core/pkg/config"
 	"github.com/Swift-Mobile-Solutions-Dev/roaming-core/pkg/config/yamlprovider"
@@ -66,13 +67,32 @@ func run(args []string) error {
 	}
 	snap := store.Load()
 
-	srv := server.New(log, store)
-	srv.SetPeerManager(peer.NewManager(peer.Config{
+	rt := snap.Value.Diameter.Routing
+	rtr := router.New(router.Options{
+		LocalHost:  snap.Value.Diameter.OriginHost,
+		LocalRealm: snap.Value.Diameter.OriginRealm,
+		Source: func() *config.Config {
+			if s := store.Load(); s != nil {
+				return s.Value
+			}
+			return nil
+		},
+		TTL:        rt.TransactionTTL,
+		MaxPending: rt.MaxPending,
+		BindingTTL: rt.BindingTTL,
+		Log:        log,
+	})
+	go rtr.Run(ctx)
+	mgr := peer.NewManager(peer.Config{
 		Local:     peer.LocalFromConfig(snap.Value),
 		Authorize: peer.StoreAuthorizer(store),
 		Registry:  corepeer.NewRegistry(),
+		Handler:   rtr.HandleSession,
 		Log:       log,
-	}))
+	})
+	rtr.SetDirectory(router.ManagerDirectory(mgr))
+	srv := server.New(log, store)
+	srv.SetPeerManager(mgr)
 	if err := srv.Start(ctx, snap.Value); err != nil {
 		return err
 	}
