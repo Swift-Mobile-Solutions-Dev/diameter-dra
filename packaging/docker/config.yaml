@@ -1,0 +1,35 @@
+# Default container configuration. Mount your own file (or a ConfigMap) over
+# /etc/diameter-dra/config.yaml; changes are hot-reloaded.
+# Uses RFC 5737 documentation addresses and example realms only.
+
+diameter:
+  origin_host: dra01.ipx.example.org
+  origin_realm: ipx.example.org
+  listeners:
+    - name: s6a-tcp
+      transport: tcp
+      addresses: [0.0.0.0]
+      port: 3868
+  security:
+    rate_limit:
+      requests_per_second: 500
+      burst: 1000
+    validate_identifiers: true
+
+admin:
+  listen: 0.0.0.0:9090 # /healthz /readyz /metrics
+
+peers:
+  - name: hss-1
+    address: hss-1.epc.mnc001.mcc001.3gppnetwork.org:3868
+    realm: epc.mnc001.mcc001.3gppnetwork.org
+
+routes:
+  imsi:
+    - match: "00101"
+      peer: hss-1
+      name: example-hss
+
+allowlist:
+  cidrs: [192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24]
+  realms: [epc.mnc001.mcc001.3gppnetwork.org]
