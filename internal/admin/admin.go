@@ -38,6 +38,8 @@ func Handler(store *core.Store[*config.Config], srv *server.Server) http.Handler
 		m("diameter_dra_connections_active", "gauge", "Currently open peer connections.", srv.Stats.Active.Load())
 		m("diameter_dra_messages_received_total", "counter", "Framed Diameter messages received.", srv.Stats.Messages.Load())
 		m("diameter_dra_frame_errors_total", "counter", "Invalid frames received.", srv.Stats.FrameErrs.Load())
+		m("diameter_dra_connections_rejected_total", "counter", "Peers refused by the allowlist.", srv.Stats.Rejected.Load())
+		m("diameter_dra_connections_overflow_total", "counter", "Connections refused by the connection cap.", srv.Stats.Overflow.Load())
 		m("diameter_dra_config_version", "gauge", "Current config snapshot version.", ver)
 		m("diameter_dra_config_reload_errors_total", "counter", "Rejected config updates.", store.Errors())
 	})

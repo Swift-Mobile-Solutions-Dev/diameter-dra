@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/diameter"
 )
@@ -50,6 +51,31 @@ func (c *Conn) ReadMessage() ([]byte, error) {
 		return nil, err
 	}
 	return buf, nil
+}
+
+// ReadMessageTimeout is ReadMessage with slow-peer protection: it waits up to
+// idle for the first byte of a frame, then requires the rest of the frame
+// (header and body) to arrive within frame. Zero durations disable that
+// deadline. Deadlines are cleared on return.
+func (c *Conn) ReadMessageTimeout(idle, frame time.Duration) ([]byte, error) {
+	defer func() { _ = c.nc.SetReadDeadline(time.Time{}) }()
+	if err := setDeadline(c.nc, idle); err != nil {
+		return nil, err
+	}
+	if _, err := c.br.Peek(1); err != nil {
+		return nil, err
+	}
+	if err := setDeadline(c.nc, frame); err != nil {
+		return nil, err
+	}
+	return c.ReadMessage()
+}
+
+func setDeadline(nc net.Conn, d time.Duration) error {
+	if d <= 0 {
+		return nc.SetReadDeadline(time.Time{})
+	}
+	return nc.SetReadDeadline(time.Now().Add(d))
 }
 
 // Read reads and decodes one message.

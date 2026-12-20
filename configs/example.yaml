@@ -17,6 +17,11 @@ diameter:
       transport: tls
       addresses: [192.0.2.10]
       port: 5868
+  limits: # optional; shown with defaults (read at startup)
+    max_connections: 1024
+    handshake_timeout: 5s
+    idle_timeout: 60s
+    frame_timeout: 5s
   tls:
     cert_file: /etc/diameter-dra/tls/server.pem
     key_file: /etc/diameter-dra/tls/server.key

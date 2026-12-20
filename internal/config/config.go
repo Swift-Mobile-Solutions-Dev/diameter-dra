@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -29,6 +30,41 @@ type Diameter struct {
 	OriginRealm string     `yaml:"origin_realm"`
 	Listeners   []Listener `yaml:"listeners"`
 	TLS         TLS        `yaml:"tls"`
+	Limits      Limits     `yaml:"limits"`
+}
+
+// Limits bound untrusted connections. Zero values select the defaults below.
+// They are read at startup; changing them requires a restart.
+type Limits struct {
+	MaxConnections   int           `yaml:"max_connections"`   // default 1024
+	HandshakeTimeout time.Duration `yaml:"handshake_timeout"` // TLS handshake, default 5s
+	IdleTimeout      time.Duration `yaml:"idle_timeout"`      // wait for next frame, default 60s
+	FrameTimeout     time.Duration `yaml:"frame_timeout"`     // complete a started frame, default 5s
+}
+
+// Default connection limits.
+const (
+	DefaultMaxConnections   = 1024
+	DefaultHandshakeTimeout = 5 * time.Second
+	DefaultIdleTimeout      = 60 * time.Second
+	DefaultFrameTimeout     = 5 * time.Second
+)
+
+// WithDefaults returns l with zero fields replaced by defaults.
+func (l Limits) WithDefaults() Limits {
+	if l.MaxConnections == 0 {
+		l.MaxConnections = DefaultMaxConnections
+	}
+	if l.HandshakeTimeout == 0 {
+		l.HandshakeTimeout = DefaultHandshakeTimeout
+	}
+	if l.IdleTimeout == 0 {
+		l.IdleTimeout = DefaultIdleTimeout
+	}
+	if l.FrameTimeout == 0 {
+		l.FrameTimeout = DefaultFrameTimeout
+	}
+	return l
 }
 
 // Listener describes one transport endpoint.
@@ -76,6 +112,9 @@ func (c *Config) Validate() error {
 	d := c.Diameter
 	if d.OriginHost == "" || d.OriginRealm == "" {
 		return errors.New("diameter: origin_host and origin_realm are required")
+	}
+	if lm := d.Limits; lm.MaxConnections < 0 || lm.HandshakeTimeout < 0 || lm.IdleTimeout < 0 || lm.FrameTimeout < 0 {
+		return errors.New("diameter.limits: values must not be negative")
 	}
 	names := map[string]struct{}{}
 	for i, l := range d.Listeners {

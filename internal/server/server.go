@@ -13,9 +13,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/config"
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/transport"
+	"github.com/Swift-Mobile-Solutions-Dev/roaming-core/pkg/allowlist"
+	core "github.com/Swift-Mobile-Solutions-Dev/roaming-core/pkg/config"
 )
 
 // Stats are lock-free counters exported via /metrics.
@@ -24,6 +27,8 @@ type Stats struct {
 	Active    atomic.Int64
 	Messages  atomic.Uint64
 	FrameErrs atomic.Uint64
+	Rejected  atomic.Uint64 // peers refused by the allowlist
+	Overflow  atomic.Uint64 // connections refused by the connection cap
 }
 
 // Server runs the configured listeners.
@@ -34,10 +39,66 @@ type Server struct {
 	listeners []*transport.Listener
 	wg        sync.WaitGroup
 	ready     atomic.Bool
+	store     *core.Store[*config.Config]
+	limits    config.Limits
+	sem       chan struct{}
+	allow     atomic.Pointer[allowCache]
 }
 
-// New returns a Server.
-func New(log *slog.Logger) *Server { return &Server{log: log} }
+// allowCache memoises the compiled allowlist for one config snapshot so the
+// accept path stays cheap while following hot reloads.
+type allowCache struct {
+	snap *core.Snapshot[*config.Config]
+	list *allowlist.List
+}
+
+// New returns a Server. The allowlist is read from store on every accepted
+// connection, so it follows hot reload; a nil store or empty snapshot denies
+// every peer (fail closed).
+func New(log *slog.Logger, store *core.Store[*config.Config]) *Server {
+	return &Server{log: log, store: store}
+}
+
+// allowed reports whether every address of the peer is in the allowlist.
+func (s *Server) allowed(c *transport.Conn) bool {
+	if s.store == nil {
+		return false
+	}
+	snap := s.store.Load()
+	if snap == nil || snap.Value == nil {
+		return false
+	}
+	ac := s.allow.Load()
+	if ac == nil || ac.snap != snap {
+		l, err := allowlist.New(allowlist.Spec{CIDRs: snap.Value.Allowlist.CIDRs})
+		if err != nil {
+			return false
+		}
+		ac = &allowCache{snap: snap, list: l}
+		s.allow.Store(ac)
+	}
+	addrs := c.RemoteAddrs()
+	if len(addrs) == 0 {
+		return false
+	}
+	for _, a := range addrs {
+		if !ac.list.AllowAddr(a) {
+			return false
+		}
+	}
+	return true
+}
+
+// Addrs returns the bound address of every listener, in configuration order.
+func (s *Server) Addrs() []net.Addr {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]net.Addr, 0, len(s.listeners))
+	for _, l := range s.listeners {
+		out = append(out, l.Addr())
+	}
+	return out
+}
 
 // Ready reports whether all listeners are bound.
 func (s *Server) Ready() bool { return s.ready.Load() }
@@ -45,6 +106,8 @@ func (s *Server) Ready() bool { return s.ready.Load() }
 // Start binds every listener in cfg and begins accepting. It returns an error
 // (closing anything already bound) if any listener fails.
 func (s *Server) Start(ctx context.Context, cfg *config.Config) error {
+	s.limits = cfg.Diameter.Limits.WithDefaults()
+	s.sem = make(chan struct{}, s.limits.MaxConnections)
 	for _, l := range cfg.Diameter.Listeners {
 		ln, err := s.bind(cfg, l)
 		if err != nil {
@@ -91,6 +154,20 @@ func (s *Server) accept(ctx context.Context, name string, ln *transport.Listener
 			}
 			return
 		}
+		if !s.allowed(c) {
+			s.Stats.Rejected.Add(1)
+			s.log.Warn("peer not in allowlist, closing", "listener", name, "remote", c.RemoteAddr().String())
+			_ = c.Close()
+			continue
+		}
+		select {
+		case s.sem <- struct{}{}:
+		default:
+			s.Stats.Overflow.Add(1)
+			s.log.Warn("connection limit reached, closing", "listener", name, "remote", c.RemoteAddr().String())
+			_ = c.Close()
+			continue
+		}
 		s.Stats.Accepted.Add(1)
 		s.Stats.Active.Add(1)
 		s.wg.Add(1)
@@ -102,12 +179,22 @@ func (s *Server) accept(ctx context.Context, name string, ln *transport.Listener
 // machines and routing are layered on top in later work.
 func (s *Server) serve(ctx context.Context, name string, c *transport.Conn) {
 	defer s.wg.Done()
+	defer func() { <-s.sem }()
 	defer s.Stats.Active.Add(-1)
 	defer c.Close()
 	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
 	defer stop()
+	// tls.Listen handshakes lazily on first I/O; bound it explicitly.
+	if tc, ok := c.NetConn().(*tls.Conn); ok {
+		_ = tc.SetDeadline(time.Now().Add(s.limits.HandshakeTimeout))
+		if err := tc.HandshakeContext(ctx); err != nil {
+			s.log.Debug("tls handshake failed", "listener", name, "err", err)
+			return
+		}
+		_ = tc.SetDeadline(time.Time{})
+	}
 	for {
-		if _, err := c.ReadMessage(); err != nil {
+		if _, err := c.ReadMessageTimeout(s.limits.IdleTimeout, s.limits.FrameTimeout); err != nil {
 			if errors.Is(err, transport.ErrFrame) {
 				s.Stats.FrameErrs.Add(1)
 				s.log.Warn("invalid frame, closing", "listener", name, "remote", c.RemoteAddr().String())

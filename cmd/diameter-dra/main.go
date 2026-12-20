@@ -64,7 +64,7 @@ func run(args []string) error {
 	}
 	snap := store.Load()
 
-	srv := server.New(log)
+	srv := server.New(log, store)
 	if err := srv.Start(ctx, snap.Value); err != nil {
 		return err
 	}

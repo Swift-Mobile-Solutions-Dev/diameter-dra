@@ -22,7 +22,7 @@ func get(h http.Handler, path string) (int, string) {
 
 func TestEndpoints(t *testing.T) {
 	store := core.NewStore[*config.Config]()
-	srv := server.New(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	srv := server.New(slog.New(slog.NewTextHandler(io.Discard, nil)), store)
 	h := Handler(store, srv)
 
 	if c, _ := get(h, "/healthz"); c != 200 {
