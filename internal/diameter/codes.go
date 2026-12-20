@@ -62,8 +62,10 @@ const (
 	ResultAppUnsupported  uint32 = 3007
 	ResultUnknownPeer     uint32 = 3010
 	ResultNoCommonApp     uint32 = 5010
+	ResultInvalidAVPValue uint32 = 5004
 	ResultMissingAVP      uint32 = 5005
 	ResultUnableToComply  uint32 = 5012
+	ResultInvalidAVPLen   uint32 = 5014
 
 	// Disconnect-Cause values (RFC 6733 §5.4.3).
 	DisconnectRebooting       uint32 = 0

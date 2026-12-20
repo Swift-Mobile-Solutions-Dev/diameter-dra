@@ -22,6 +22,16 @@ diameter:
     handshake_timeout: 5s
     idle_timeout: 60s
     frame_timeout: 5s
+  security: # optional ingress hardening; follows hot reloads
+    rate_limit:
+      requests_per_second: 500 # per peer; 0 disables. Excess gets DIAMETER_TOO_BUSY (3004)
+      burst: 1000
+    max_message_size: 65535
+    max_avp_depth: 8
+    validate_identifiers: true # IMSI and Visited-PLMN-Id format checks
+    bind_origin: false # require Origin-Realm to match the sending peer
+    # peer_realms: {ipx-peer: [partner.example]}
+    # peer_ips: {ipx-peer: [192.0.2.0/24]}
   tls:
     cert_file: /etc/diameter-dra/tls/server.pem
     key_file: /etc/diameter-dra/tls/server.key

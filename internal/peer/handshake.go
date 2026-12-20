@@ -49,6 +49,12 @@ func (s *Session) Host() string { return s.remote.Host }
 // Name returns the configured peer name.
 func (s *Session) Name() string { return s.name }
 
+// Realm returns the peer's Origin-Realm from the capabilities exchange.
+func (s *Session) Realm() string { return s.remote.Realm }
+
+// RemoteIP returns the transport source address (invalid when unknown).
+func (s *Session) RemoteIP() netip.Addr { return s.remoteIP }
+
 // Send writes a message to the peer.
 func (s *Session) Send(msg *diameter.Message) error { return s.conn.Write(msg) }
 

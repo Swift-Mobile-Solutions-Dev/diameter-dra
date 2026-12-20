@@ -2,19 +2,45 @@
 package admin
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/config"
+	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/metrics"
+	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/security"
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/server"
 	core "github.com/Swift-Mobile-Solutions-Dev/roaming-core/pkg/config"
 )
 
+// Option extends the admin handler.
+type Option func(*options)
+
+type options struct {
+	metrics *metrics.Metrics
+	lookup  func(imsi string) ([]string, bool)
+}
+
+// WithMetrics appends relay telemetry to /metrics.
+func WithMetrics(m *metrics.Metrics) Option { return func(o *options) { o.metrics = m } }
+
+// WithRouteLookup mounts GET /api/route?imsi=... , a dry-run IMSI route lookup.
+func WithRouteLookup(f func(imsi string) ([]string, bool)) Option {
+	return func(o *options) { o.lookup = f }
+}
+
 // Handler builds the admin mux. Metrics use the Prometheus text exposition
 // format, written by hand to avoid a heavy dependency.
-func Handler(store *core.Store[*config.Config], srv *server.Server) http.Handler {
+func Handler(store *core.Store[*config.Config], srv *server.Server, opts ...Option) http.Handler {
+	var o options
+	for _, f := range opts {
+		f(&o)
+	}
 	mux := http.NewServeMux()
+	if o.lookup != nil {
+		mux.HandleFunc("/api/route", routeHandler(o.lookup))
+	}
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok\n"))
 	})
@@ -42,8 +68,22 @@ func Handler(store *core.Store[*config.Config], srv *server.Server) http.Handler
 		m("diameter_dra_connections_overflow_total", "counter", "Connections refused by the connection cap.", srv.Stats.Overflow.Load())
 		m("diameter_dra_config_version", "gauge", "Current config snapshot version.", ver)
 		m("diameter_dra_config_reload_errors_total", "counter", "Rejected config updates.", store.Errors())
+		o.metrics.Write(w)
 	})
 	return mux
+}
+
+func routeHandler(lookup func(string) ([]string, bool)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		imsi := r.URL.Query().Get("imsi")
+		if !security.ValidIMSI(imsi) {
+			http.Error(w, "invalid imsi", http.StatusBadRequest)
+			return
+		}
+		targets, ok := lookup(imsi)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"imsi": imsi, "matched": ok, "targets": targets})
+	}
 }
 
 // NewServer returns an http.Server with conservative timeouts.

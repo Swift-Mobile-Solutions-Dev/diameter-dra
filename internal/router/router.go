@@ -7,13 +7,16 @@ package router
 import (
 	"context"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/config"
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/diameter"
+	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/metrics"
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/peer"
+	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/security"
 )
 
 // Defaults for zero Options fields.
@@ -39,6 +42,18 @@ type Options struct {
 	BindingTTL time.Duration
 	Log        *slog.Logger
 	Now        func() time.Time // for tests
+	// Guard vets every inbound request before routing (nil disables).
+	// Its limits follow the config snapshot returned by Source.
+	Guard *security.Guard
+	// Metrics receives request/answer telemetry (nil disables).
+	Metrics *metrics.Metrics
+}
+
+// Identified is implemented by links that know the sender's realm and source
+// address, enabling the guard's anti-spoofing checks.
+type Identified interface {
+	Realm() string
+	RemoteIP() netip.Addr
 }
 
 type dirBox struct{ d Directory }
@@ -118,6 +133,9 @@ func (r *Router) table() *routeTable {
 		return c.tbl
 	}
 	c := &compiled{cfg: cfg, tbl: compile(cfg)}
+	if r.opt.Guard != nil {
+		r.opt.Guard.Configure(cfg.Diameter.Security)
+	}
 	r.snap.Store(c)
 	return c.tbl
 }
@@ -151,6 +169,7 @@ func isReverse(code uint32) bool {
 }
 
 func (r *Router) reply(to Link, req *diameter.Message, result uint32, msg string) {
+	r.opt.Metrics.Answer(to.Name(), req.Header.Code, result, true)
 	ans := diameter.ErrorAnswer(req, result, r.opt.LocalHost, r.opt.LocalRealm, msg)
 	if err := to.Send(ans); err != nil {
 		r.opt.Log.Debug("answer to ingress failed", "peer", to.Name(), "err", err)
@@ -159,6 +178,16 @@ func (r *Router) reply(to Link, req *diameter.Message, result uint32, msg string
 
 func (r *Router) handleRequest(in Link, m *diameter.Message) {
 	h := m.Header
+	r.opt.Metrics.Request(in.Name(), h.Code)
+	tbl := r.table() // also refreshes the guard's limits
+	if g := r.opt.Guard; g != nil {
+		if v := g.Check(senderOf(in), m); !v.OK() {
+			r.opt.Metrics.Drop(in.Name(), string(v.Reason))
+			r.opt.Log.Debug("request refused", "peer", in.Name(), "reason", string(v.Reason))
+			r.reply(in, m, v.Result, v.Msg)
+			return
+		}
+	}
 	if h.AppID != diameter.AppIDS6a || !(isForward(h.Code) || isReverse(h.Code)) {
 		r.reply(in, m, diameter.ResultAppUnsupported, "unsupported application or command")
 		return
@@ -167,7 +196,6 @@ func (r *Router) handleRequest(in Link, m *diameter.Message) {
 		r.reply(in, m, diameter.ResultLoopDetected, "loop detected")
 		return
 	}
-	tbl := r.table()
 	dir := r.dir.Load()
 	if tbl == nil || dir == nil {
 		r.reply(in, m, diameter.ResultUnableToDeliver, "no route")
@@ -288,6 +316,11 @@ func (r *Router) handleAnswer(from Link, m *diameter.Message) {
 		r.opt.Log.Debug("unmatched answer dropped", "peer", from.Name(), "hbh", m.Header.HopByHop)
 		return
 	}
+	if r.opt.Metrics != nil {
+		res, _ := resultCode(m)
+		r.opt.Metrics.Answer(from.Name(), p.cmd, res, false)
+		r.opt.Metrics.ObserveLatency(p.cmd, r.opt.Now().Sub(p.start))
+	}
 	if !m.Header.IsError() && resultOK(m) {
 		switch p.cmd {
 		case diameter.CmdUpdateLocation, diameter.CmdAuthenticationInfo:
@@ -307,12 +340,37 @@ func (r *Router) handleAnswer(from Link, m *diameter.Message) {
 	}
 }
 
-func resultOK(m *diameter.Message) bool {
+func resultCode(m *diameter.Message) (uint32, bool) {
 	if a, ok := m.Find(diameter.AVPResultCode, 0); ok {
 		v, err := a.Unsigned32()
-		return err == nil && v == diameter.ResultSuccess
+		return v, err == nil
 	}
-	return false
+	return 0, false
+}
+
+func resultOK(m *diameter.Message) bool {
+	v, ok := resultCode(m)
+	return ok && v == diameter.ResultSuccess
+}
+
+// senderOf describes the peer behind in for the security guard.
+func senderOf(in Link) security.Peer {
+	p := security.Peer{Name: in.Name()}
+	if id, ok := in.(Identified); ok {
+		p.Realm, p.IP = id.Realm(), id.RemoteIP()
+	}
+	return p
+}
+
+// Lookup is a dry-run IMSI route lookup: it returns the failover group (best
+// first) the current config would use for imsi, without sending anything.
+func (r *Router) Lookup(imsi string) ([]string, bool) {
+	tbl := r.table()
+	if tbl == nil {
+		return nil, false
+	}
+	g, ok := tbl.lookupIMSI(imsi)
+	return append([]string(nil), g...), ok
 }
 
 // leanRequest keeps only what a synthesised answer needs, with private copies.
