@@ -122,6 +122,9 @@ type Listener struct {
 	nl net.Listener
 }
 
+// NewListener wraps an existing net.Listener.
+func NewListener(nl net.Listener) *Listener { return &Listener{nl: nl} }
+
 // Accept waits for the next connection.
 func (l *Listener) Accept() (*Conn, error) {
 	nc, err := l.nl.Accept()

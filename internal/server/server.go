@@ -37,6 +37,7 @@ type Server struct {
 	Stats     Stats
 	mu        sync.Mutex
 	listeners []*transport.Listener
+	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 	ready     atomic.Bool
 	store     *core.Store[*config.Config]
@@ -108,6 +109,10 @@ func (s *Server) Ready() bool { return s.ready.Load() }
 func (s *Server) Start(ctx context.Context, cfg *config.Config) error {
 	s.limits = cfg.Diameter.Limits.WithDefaults()
 	s.sem = make(chan struct{}, s.limits.MaxConnections)
+	ctx, cancel := context.WithCancel(ctx)
+	s.mu.Lock()
+	s.cancel = cancel
+	s.mu.Unlock()
 	for _, l := range cfg.Diameter.Listeners {
 		ln, err := s.bind(cfg, l)
 		if err != nil {
@@ -146,14 +151,28 @@ func (s *Server) bind(cfg *config.Config, l config.Listener) (*transport.Listene
 
 func (s *Server) accept(ctx context.Context, name string, ln *transport.Listener) {
 	defer s.wg.Done()
+	var delay time.Duration
 	for {
 		c, err := ln.Accept()
 		if err != nil {
-			if ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
-				s.log.Error("accept failed", "listener", name, "err", err)
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
 			}
-			return
+			// Transient failure (EMFILE, ECONNABORTED, ...): back off and retry.
+			if delay == 0 {
+				delay = 5 * time.Millisecond
+			} else if delay *= 2; delay > time.Second {
+				delay = time.Second
+			}
+			s.log.Error("accept failed, retrying", "listener", name, "err", err, "delay", delay)
+			select {
+			case <-time.After(delay):
+				continue
+			case <-ctx.Done():
+				return
+			}
 		}
+		delay = 0
 		if !s.allowed(c) {
 			s.Stats.Rejected.Add(1)
 			s.log.Warn("peer not in allowlist, closing", "listener", name, "remote", c.RemoteAddr().String())
@@ -213,7 +232,11 @@ func (s *Server) Close() {
 	s.mu.Lock()
 	ls := s.listeners
 	s.listeners = nil
+	cancel := s.cancel
 	s.mu.Unlock()
+	if cancel != nil {
+		cancel() // closes every tracked connection via context.AfterFunc
+	}
 	for _, l := range ls {
 		_ = l.Close()
 	}

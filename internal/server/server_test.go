@@ -5,11 +5,13 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/config"
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/diameter"
+	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/transport"
 	core "github.com/Swift-Mobile-Solutions-Dev/roaming-core/pkg/config"
 )
 
@@ -147,6 +149,85 @@ func TestFrameTimeoutClosesSlowHeader(t *testing.T) {
 	}
 	expectClosed(t, c)
 	eventually(t, "active back to 0", func() bool { return srv.Stats.Active.Load() == 0 })
+}
+
+// flakyListener fails Accept once with a temporary error, then serves conns.
+type flakyListener struct {
+	net.Listener
+	mu     sync.Mutex
+	failed bool
+}
+
+type tempErr struct{}
+
+func (tempErr) Error() string   { return "too many open files" }
+func (tempErr) Timeout() bool   { return false }
+func (tempErr) Temporary() bool { return true }
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	first := !l.failed
+	l.failed = true
+	l.mu.Unlock()
+	if first {
+		return nil, tempErr{}
+	}
+	return l.Listener.Accept()
+}
+
+func TestAcceptSurvivesTemporaryError(t *testing.T) {
+	cfg := &config.Config{Diameter: config.Diameter{OriginHost: "dra.example.org", OriginRealm: "example.org"}}
+	cfg.Allowlist.CIDRs = []string{"127.0.0.0/8"}
+	store := core.NewStore[*config.Config]()
+	if _, err := store.Update(cfg, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	srv := New(slog.New(slog.NewTextHandler(io.Discard, nil)), store)
+	srv.limits = config.Limits{}.WithDefaults()
+	srv.sem = make(chan struct{}, srv.limits.MaxConnections)
+	nl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := transport.NewListener(&flakyListener{Listener: nl})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv.wg.Add(1)
+	go srv.accept(ctx, "flaky", ln)
+	c := dial(t, nl.Addr().String())
+	if _, err := c.Write(validFrame(t)); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "message after temporary error", func() bool { return srv.Stats.Messages.Load() == 1 })
+	cancel()
+	_ = ln.Close()
+	srv.wg.Wait()
+}
+
+func TestCloseDoesNotWaitForIdleTimeout(t *testing.T) {
+	cfg := &config.Config{Diameter: config.Diameter{
+		OriginHost: "dra.example.org", OriginRealm: "example.org",
+		Limits:    config.Limits{IdleTimeout: time.Minute},
+		Listeners: []config.Listener{{Name: "t", Transport: "tcp", Addresses: []string{"127.0.0.1"}}},
+	}}
+	cfg.Allowlist.CIDRs = []string{"127.0.0.0/8"}
+	store := core.NewStore[*config.Config]()
+	if _, err := store.Update(cfg, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	srv := New(slog.New(slog.NewTextHandler(io.Discard, nil)), store)
+	if err := srv.Start(context.Background(), cfg); err != nil { // never cancelled
+		t.Fatal(err)
+	}
+	dial(t, srv.Addrs()[0].String())
+	eventually(t, "accepted", func() bool { return srv.Stats.Active.Load() == 1 })
+	done := make(chan struct{})
+	go func() { srv.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close blocked on idle connection")
+	}
 }
 
 func TestMaxConnections(t *testing.T) {
