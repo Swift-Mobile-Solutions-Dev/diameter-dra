@@ -1,0 +1,119 @@
+// Package config extends the shared roaming-core schema with DRA-specific
+// settings (Diameter identity, listeners, TLS and the admin endpoint).
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	core "github.com/Swift-Mobile-Solutions-Dev/roaming-core/pkg/config"
+)
+
+// Config is the full daemon configuration. The roaming-core fields (peers,
+// routes, allowlist) are inlined at the top level.
+type Config struct {
+	core.Config `yaml:",inline"`
+	Diameter    Diameter `yaml:"diameter"`
+	Admin       Admin    `yaml:"admin"`
+}
+
+// Diameter holds the local Diameter identity and listeners.
+type Diameter struct {
+	OriginHost  string     `yaml:"origin_host"`
+	OriginRealm string     `yaml:"origin_realm"`
+	Listeners   []Listener `yaml:"listeners"`
+	TLS         TLS        `yaml:"tls"`
+}
+
+// Listener describes one transport endpoint.
+type Listener struct {
+	Name      string   `yaml:"name"`
+	Transport string   `yaml:"transport"` // tcp | tls | sctp
+	Addresses []string `yaml:"addresses"` // one IP (tcp/tls: host) or several (sctp multi-homing)
+	Port      int      `yaml:"port"`
+}
+
+// TLS locates PEM material for tls listeners.
+type TLS struct {
+	CertFile     string `yaml:"cert_file"`
+	KeyFile      string `yaml:"key_file"`
+	ClientCAFile string `yaml:"client_ca_file"` // set to require mTLS
+}
+
+// Admin configures the /healthz, /readyz and /metrics HTTP server.
+type Admin struct {
+	Listen string `yaml:"listen"`
+}
+
+// Parse strictly decodes YAML (unknown fields are errors).
+func Parse(data []byte) (*Config, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	var c Config
+	if err := dec.Decode(&c); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, errors.New("config: empty document")
+		}
+		return nil, fmt.Errorf("config: parse yaml: %w", err)
+	}
+	return &c, nil
+}
+
+// Validate implements roaming-core's config.Validator.
+func (c *Config) Validate() error {
+	if c == nil {
+		return errors.New("nil config")
+	}
+	if err := c.Config.Validate(); err != nil {
+		return err
+	}
+	d := c.Diameter
+	if d.OriginHost == "" || d.OriginRealm == "" {
+		return errors.New("diameter: origin_host and origin_realm are required")
+	}
+	names := map[string]struct{}{}
+	for i, l := range d.Listeners {
+		if l.Name == "" {
+			return fmt.Errorf("diameter.listeners[%d]: empty name", i)
+		}
+		if _, dup := names[l.Name]; dup {
+			return fmt.Errorf("diameter.listeners[%d]: duplicate name", i)
+		}
+		names[l.Name] = struct{}{}
+		if l.Port < 0 || l.Port > 65535 {
+			return fmt.Errorf("diameter.listeners[%d]: invalid port", i)
+		}
+		if len(l.Addresses) == 0 {
+			return fmt.Errorf("diameter.listeners[%d]: addresses required", i)
+		}
+		for _, a := range l.Addresses {
+			if net.ParseIP(a) == nil {
+				return fmt.Errorf("diameter.listeners[%d]: invalid IP %q", i, a)
+			}
+		}
+		switch strings.ToLower(l.Transport) {
+		case "sctp":
+		case "tcp", "tls":
+			if len(l.Addresses) != 1 {
+				return fmt.Errorf("diameter.listeners[%d]: %s takes exactly one address", i, l.Transport)
+			}
+			if strings.EqualFold(l.Transport, "tls") && (d.TLS.CertFile == "" || d.TLS.KeyFile == "") {
+				return fmt.Errorf("diameter.listeners[%d]: tls requires diameter.tls cert_file and key_file", i)
+			}
+		default:
+			return fmt.Errorf("diameter.listeners[%d]: unknown transport %q", i, l.Transport)
+		}
+	}
+	if c.Admin.Listen != "" {
+		if _, _, err := net.SplitHostPort(c.Admin.Listen); err != nil {
+			return fmt.Errorf("admin.listen: %w", err)
+		}
+	}
+	return nil
+}
