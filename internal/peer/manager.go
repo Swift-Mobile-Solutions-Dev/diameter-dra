@@ -46,6 +46,10 @@ type Config struct {
 	// Handler receives application (non-base) messages from open peers. When
 	// nil, requests are answered with DIAMETER_UNABLE_TO_DELIVER.
 	Handler func(s *Session, m *diameter.Message)
+	// OnClose is called after an open session ends and has been removed from
+	// the manager (not when it was merely replaced by an election winner), so
+	// the router can reroute transactions still waiting on that peer.
+	OnClose func(s *Session)
 	Log     *slog.Logger
 }
 
@@ -90,6 +94,7 @@ type Manager struct {
 	mu       sync.Mutex
 	sessions map[string]*Session // keyed by lower-cased Origin-Host
 	ids      atomic.Uint32
+	cause    atomic.Uint32 // Disconnect-Cause for shutdown DPRs
 }
 
 // NewManager returns a Manager with defaults applied to cfg.
@@ -170,8 +175,15 @@ func (m *Manager) unregister(s *Session) {
 	m.mu.Unlock()
 	if cur {
 		m.setState(s.name, corepeer.Down)
+		if m.cfg.OnClose != nil {
+			m.cfg.OnClose(s)
+		}
 	}
 }
+
+// SetDisconnectCause selects the Disconnect-Cause sent in the DPR at shutdown
+// (DisconnectRebooting by default; DisconnectBusy after an unfinished drain).
+func (m *Manager) SetDisconnectCause(cause uint32) { m.cause.Store(cause) }
 
 // Serve runs the responder side of an accepted connection until it closes. It
 // always closes c. A nil error means a clean DPR/DPA or local shutdown.
