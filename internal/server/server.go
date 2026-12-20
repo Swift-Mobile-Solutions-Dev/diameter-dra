@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/config"
+	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/peer"
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/transport"
 	"github.com/Swift-Mobile-Solutions-Dev/roaming-core/pkg/allowlist"
 	core "github.com/Swift-Mobile-Solutions-Dev/roaming-core/pkg/config"
@@ -44,6 +45,7 @@ type Server struct {
 	limits    config.Limits
 	sem       chan struct{}
 	allow     atomic.Pointer[allowCache]
+	peers     atomic.Pointer[peer.Manager]
 }
 
 // allowCache memoises the compiled allowlist for one config snapshot so the
@@ -89,6 +91,11 @@ func (s *Server) allowed(c *transport.Conn) bool {
 	}
 	return true
 }
+
+// SetPeerManager makes accepted connections run the RFC 6733 peer state
+// machine (CER/CEA, watchdog, DPR/DPA) instead of a bare read loop. Without a
+// manager, connections that pass the address allowlist are only framed.
+func (s *Server) SetPeerManager(m *peer.Manager) { s.peers.Store(m) }
 
 // Addrs returns the bound address of every listener, in configuration order.
 func (s *Server) Addrs() []net.Addr {
@@ -201,7 +208,13 @@ func (s *Server) serve(ctx context.Context, name string, c *transport.Conn) {
 	defer func() { <-s.sem }()
 	defer s.Stats.Active.Add(-1)
 	defer c.Close()
-	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	// With a peer manager, shutdown is graceful (DPR/DPA) and driven by ctx
+	// inside Serve; otherwise ctx cancellation closes the connection.
+	stop := context.AfterFunc(ctx, func() {
+		if s.peers.Load() == nil {
+			_ = c.Close()
+		}
+	})
 	defer stop()
 	// tls.Listen handshakes lazily on first I/O; bound it explicitly.
 	if tc, ok := c.NetConn().(*tls.Conn); ok {
@@ -211,6 +224,12 @@ func (s *Server) serve(ctx context.Context, name string, c *transport.Conn) {
 			return
 		}
 		_ = tc.SetDeadline(time.Time{})
+	}
+	if pm := s.peers.Load(); pm != nil {
+		if err := pm.Serve(ctx, c); err != nil && ctx.Err() == nil {
+			s.log.Warn("peer session ended", "listener", name, "remote", c.RemoteAddr().String(), "err", err)
+		}
+		return
 	}
 	for {
 		if _, err := c.ReadMessageTimeout(s.limits.IdleTimeout, s.limits.FrameTimeout); err != nil {

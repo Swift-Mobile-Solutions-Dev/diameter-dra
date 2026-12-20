@@ -15,9 +15,11 @@ import (
 
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/admin"
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/config"
+	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/peer"
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/server"
 	core "github.com/Swift-Mobile-Solutions-Dev/roaming-core/pkg/config"
 	"github.com/Swift-Mobile-Solutions-Dev/roaming-core/pkg/config/yamlprovider"
+	corepeer "github.com/Swift-Mobile-Solutions-Dev/roaming-core/pkg/peer"
 )
 
 func main() {
@@ -65,6 +67,12 @@ func run(args []string) error {
 	snap := store.Load()
 
 	srv := server.New(log, store)
+	srv.SetPeerManager(peer.NewManager(peer.Config{
+		Local:     peer.LocalFromConfig(snap.Value),
+		Authorize: peer.StoreAuthorizer(store),
+		Registry:  corepeer.NewRegistry(),
+		Log:       log,
+	}))
 	if err := srv.Start(ctx, snap.Value); err != nil {
 		return err
 	}
