@@ -65,7 +65,7 @@ type env struct {
 	nowMu             sync.Mutex
 }
 
-func newEnv(t *testing.T, mut func(*config.Config)) *env {
+func newEnv(t testing.TB, mut func(*config.Config)) *env {
 	t.Helper()
 	cfg := &config.Config{}
 	cfg.Peers = []core.Peer{

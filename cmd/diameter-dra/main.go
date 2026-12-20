@@ -15,8 +15,10 @@ import (
 
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/admin"
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/config"
+	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/metrics"
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/peer"
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/router"
+	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/security"
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/server"
 	core "github.com/Swift-Mobile-Solutions-Dev/roaming-core/pkg/config"
 	"github.com/Swift-Mobile-Solutions-Dev/roaming-core/pkg/config/yamlprovider"
@@ -68,7 +70,12 @@ func run(args []string) error {
 	snap := store.Load()
 
 	rt := snap.Value.Diameter.Routing
+	registry := corepeer.NewRegistry()
+	met := metrics.New()
+	met.Peers = registry.List
 	rtr := router.New(router.Options{
+		Guard:      security.New(),
+		Metrics:    met,
 		LocalHost:  snap.Value.Diameter.OriginHost,
 		LocalRealm: snap.Value.Diameter.OriginRealm,
 		Source: func() *config.Config {
@@ -86,10 +93,11 @@ func run(args []string) error {
 	mgr := peer.NewManager(peer.Config{
 		Local:     peer.LocalFromConfig(snap.Value),
 		Authorize: peer.StoreAuthorizer(store),
-		Registry:  corepeer.NewRegistry(),
+		Registry:  registry,
 		Handler:   rtr.HandleSession,
 		Log:       log,
 	})
+	met.Pending = rtr.Pending
 	rtr.SetDirectory(router.ManagerDirectory(mgr))
 	srv := server.New(log, store)
 	srv.SetPeerManager(mgr)
@@ -99,7 +107,8 @@ func run(args []string) error {
 
 	var httpSrv *http.Server
 	if addr := snap.Value.Admin.Listen; addr != "" {
-		httpSrv = admin.NewServer(addr, admin.Handler(store, srv))
+		httpSrv = admin.NewServer(addr, admin.Handler(store, srv,
+			admin.WithMetrics(met), admin.WithRouteLookup(rtr.Lookup)))
 		go func() {
 			if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Error("admin server failed", "err", err)

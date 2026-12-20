@@ -23,6 +23,7 @@ type pending struct {
 	ingress    Link
 	ingressHBH uint32
 	egress     string // peer name the request was sent to
+	start      time.Time
 	deadline   time.Time
 	req        *diameter.Message // header + Session-Id only, for synthesised answers
 	cmd        uint32
@@ -56,6 +57,7 @@ func newTable(ttl time.Duration, maxPending int) *table {
 // add stores p under a fresh outbound Hop-by-Hop id. It returns false when
 // the table is full.
 func (t *table) add(p *pending, now time.Time) (uint32, bool) {
+	p.start = now
 	p.deadline = now.Add(t.ttl)
 	for range 8 {
 		id := t.ids.Add(1)

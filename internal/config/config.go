@@ -32,6 +32,7 @@ type Diameter struct {
 	TLS         TLS        `yaml:"tls"`
 	Limits      Limits     `yaml:"limits"`
 	Routing     Routing    `yaml:"routing"`
+	Security    Security   `yaml:"security"`
 }
 
 // Routing tunes the relay engine. Transaction settings are read at startup;
@@ -145,6 +146,9 @@ func (c *Config) Validate() error {
 		if !known {
 			return fmt.Errorf("diameter.routing.sponsor: unknown peer %q", name)
 		}
+	}
+	if err := c.validateSecurity(); err != nil {
+		return err
 	}
 	names := map[string]struct{}{}
 	for i, l := range d.Listeners {
