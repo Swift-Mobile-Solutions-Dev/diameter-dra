@@ -19,9 +19,14 @@ import (
 // allowlist and limits, returning it and its address.
 func start(t *testing.T, cidrs []string, lim config.Limits) (*Server, string) {
 	t.Helper()
+	return startTransport(t, "tcp", cidrs, lim)
+}
+
+func startTransport(t *testing.T, tr string, cidrs []string, lim config.Limits) (*Server, string) {
+	t.Helper()
 	cfg := &config.Config{Diameter: config.Diameter{
 		OriginHost: "dra.example.org", OriginRealm: "example.org", Limits: lim,
-		Listeners: []config.Listener{{Name: "t", Transport: "tcp", Addresses: []string{"127.0.0.1"}, Port: 0}},
+		Listeners: []config.Listener{{Name: "t", Transport: tr, Addresses: []string{"127.0.0.1"}, Port: 0}},
 	}}
 	cfg.Allowlist.CIDRs = cidrs
 	store := core.NewStore[*config.Config]()

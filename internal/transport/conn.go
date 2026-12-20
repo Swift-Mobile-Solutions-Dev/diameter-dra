@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/Swift-Mobile-Solutions-Dev/diameter-dra/internal/diameter"
@@ -57,25 +60,57 @@ func (c *Conn) ReadMessage() ([]byte, error) {
 // idle for the first byte of a frame, then requires the rest of the frame
 // (header and body) to arrive within frame. Zero durations disable that
 // deadline. Deadlines are cleared on return.
+//
+// Transports without read-deadline support (SCTP) fall back to a watchdog
+// timer that closes the connection when a phase expires.
 func (c *Conn) ReadMessageTimeout(idle, frame time.Duration) ([]byte, error) {
-	defer func() { _ = c.nc.SetReadDeadline(time.Time{}) }()
-	if err := setDeadline(c.nc, idle); err != nil {
+	done, err := c.armDeadline(idle)
+	if err != nil {
 		return nil, err
 	}
-	if _, err := c.br.Peek(1); err != nil {
+	_, err = c.br.Peek(1)
+	if fired := done(); err != nil {
+		if fired {
+			err = fmt.Errorf("transport: idle timeout: %w", os.ErrDeadlineExceeded)
+		}
 		return nil, err
 	}
-	if err := setDeadline(c.nc, frame); err != nil {
+	done, err = c.armDeadline(frame)
+	if err != nil {
 		return nil, err
 	}
-	return c.ReadMessage()
+	raw, err := c.ReadMessage()
+	if fired := done(); err != nil && fired {
+		err = fmt.Errorf("transport: frame timeout: %w", os.ErrDeadlineExceeded)
+	}
+	return raw, err
 }
 
-func setDeadline(nc net.Conn, d time.Duration) error {
+// armDeadline bounds the next read by d. The returned func ends the phase and
+// reports whether the watchdog fired (always false when native deadlines work).
+func (c *Conn) armDeadline(d time.Duration) (func() bool, error) {
 	if d <= 0 {
-		return nc.SetReadDeadline(time.Time{})
+		return func() bool { return false }, nil
 	}
-	return nc.SetReadDeadline(time.Now().Add(d))
+	err := c.nc.SetReadDeadline(time.Now().Add(d))
+	if err == nil {
+		return func() bool {
+			_ = c.nc.SetReadDeadline(time.Time{})
+			return false
+		}, nil
+	}
+	if !errors.Is(err, syscall.EOPNOTSUPP) && !errors.Is(err, errors.ErrUnsupported) {
+		return nil, err
+	}
+	var fired atomic.Bool
+	t := time.AfterFunc(d, func() {
+		fired.Store(true)
+		_ = c.nc.Close()
+	})
+	return func() bool {
+		t.Stop()
+		return fired.Load()
+	}, nil
 }
 
 // Read reads and decodes one message.
