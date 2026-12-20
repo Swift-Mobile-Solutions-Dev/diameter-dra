@@ -1,0 +1,46 @@
+# Example diameter-dra configuration.
+# Uses RFC 5737 documentation addresses and test realms/IMSIs only.
+
+diameter:
+  origin_host: dra01.epc.mnc001.mcc001.3gppnetwork.org
+  origin_realm: epc.mnc001.mcc001.3gppnetwork.org
+  listeners:
+    - name: s6a-sctp
+      transport: sctp
+      addresses: [192.0.2.10, 198.51.100.10] # multi-homed
+      port: 3868
+    - name: s6a-tcp
+      transport: tcp
+      addresses: [192.0.2.10]
+      port: 3869
+    - name: s6a-tls
+      transport: tls
+      addresses: [192.0.2.10]
+      port: 5868
+  limits: # optional; shown with defaults (read at startup)
+    max_connections: 1024
+    handshake_timeout: 5s
+    idle_timeout: 60s
+    frame_timeout: 5s
+  tls:
+    cert_file: /etc/diameter-dra/tls/server.pem
+    key_file: /etc/diameter-dra/tls/server.key
+    client_ca_file: /etc/diameter-dra/tls/ca.pem # present => mTLS required
+
+admin:
+  listen: 127.0.0.1:9090 # /healthz /readyz /metrics
+
+peers:
+  - name: hss-1
+    address: 203.0.113.10:3868
+    realm: epc.mnc099.mcc999.3gppnetwork.org
+
+routes:
+  imsi:
+    - match: "99999"
+      peer: hss-1
+      name: test-hss
+
+allowlist:
+  cidrs: [198.51.100.0/24]
+  realms: [epc.mnc001.mcc001.3gppnetwork.org]
