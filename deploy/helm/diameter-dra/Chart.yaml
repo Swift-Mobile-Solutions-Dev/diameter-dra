@@ -1,0 +1,10 @@
+apiVersion: v2
+name: diameter-dra
+description: Carrier-grade S6a/S6d Diameter Routing Agent
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/Swift-Mobile-Solutions-Dev/diameter-dra
+sources:
+  - https://github.com/Swift-Mobile-Solutions-Dev/diameter-dra
+license: Apache-2.0

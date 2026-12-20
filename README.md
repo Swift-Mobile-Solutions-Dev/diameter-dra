@@ -12,6 +12,14 @@ Open-source, carrier-grade **S6a/S6d Diameter Routing Agent (DRA)** written in G
 - **Shared Control Plane:** Imports [`roaming-core`](https://github.com/Swift-Mobile-Solutions-Dev/roaming-core) for YAML/SQL/HTTP config hot-reload, embeddable Web Config GUI, IMSI-masked JSON logs, and Prometheus/Grafana monitoring.
 - **Packaging & E2E Interop:** Distroless Docker image, hardened systemd unit, Helm chart, fuzz tests, and containerized multi-HSS E2E interop tests in CI.
 
+## Packaging & Testing
+
+- **Docker:** `docker build -t diameter-dra .` (distroless, non-root, `CGO_ENABLED=0`).
+- **systemd:** `packaging/systemd/diameter-dra.service` (hardened, `SIGHUP` reload).
+- **Helm:** `helm install dra deploy/helm/diameter-dra` (Deployment, Service, ConfigMap, optional ServiceMonitor).
+- **E2E interop suite:** `go test ./test/e2e/...` runs MME ↔ DRA ↔ HSS-A/HSS-B scenarios against the
+  built binary; set `DRA_E2E_IMAGE=diameter-dra:e2e` to run them against a container image.
+
 ## Suite Repositories
 
 - [`gtp-proxy`](https://github.com/Swift-Mobile-Solutions-Dev/gtp-proxy) — S8 GTPv2-C & GTPv1-U Roaming Proxy

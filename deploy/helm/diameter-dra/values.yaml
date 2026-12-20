@@ -1,0 +1,110 @@
+# Default values for diameter-dra. All addresses, realms and IMSIs are
+# documentation examples; replace them for a real deployment.
+
+replicaCount: 1
+
+image:
+  repository: ghcr.io/swift-mobile-solutions-dev/diameter-dra
+  tag: "" # defaults to the chart appVersion
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+# Ports must match diameter.listeners / admin.listen in `config` below.
+service:
+  type: ClusterIP
+  annotations: {}
+  diameterPort: 3868
+  adminPort: 9090
+  # Expose the Diameter port over SCTP as well (needs a CNI with SCTP support
+  # and an sctp listener in `config`).
+  sctp:
+    enabled: false
+
+# Prometheus Operator ServiceMonitor scraping /metrics on the admin port.
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  labels: {}
+
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: admin
+  initialDelaySeconds: 2
+  periodSeconds: 10
+  failureThreshold: 3
+
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: admin
+  initialDelaySeconds: 2
+  periodSeconds: 5
+  failureThreshold: 3
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Rendered into the ConfigMap as config.yaml (see configs/example.yaml for the
+# full schema). The file is hot-reloaded when the ConfigMap changes.
+config:
+  diameter:
+    origin_host: dra01.ipx.example.org
+    origin_realm: ipx.example.org
+    listeners:
+      - name: s6a-tcp
+        transport: tcp
+        addresses: [0.0.0.0]
+        port: 3868
+    security:
+      rate_limit:
+        requests_per_second: 500
+        burst: 1000
+      validate_identifiers: true
+  admin:
+    listen: 0.0.0.0:9090
+  peers:
+    - name: hss-1
+      address: hss-1.epc.mnc001.mcc001.3gppnetwork.org:3868
+      realm: epc.mnc001.mcc001.3gppnetwork.org
+  routes:
+    imsi:
+      - match: "00101"
+        peer: hss-1
+        name: example-hss
+  allowlist:
+    cidrs: [192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24]
+    realms: [epc.mnc001.mcc001.3gppnetwork.org]
