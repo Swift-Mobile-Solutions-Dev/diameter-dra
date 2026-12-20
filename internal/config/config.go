@@ -31,6 +31,24 @@ type Diameter struct {
 	Listeners   []Listener `yaml:"listeners"`
 	TLS         TLS        `yaml:"tls"`
 	Limits      Limits     `yaml:"limits"`
+	Routing     Routing    `yaml:"routing"`
+}
+
+// Routing tunes the relay engine. Transaction settings are read at startup;
+// Sponsor policies follow hot reloads.
+type Routing struct {
+	TransactionTTL time.Duration `yaml:"transaction_ttl"` // pending request lifetime, default 10s
+	MaxPending     int           `yaml:"max_pending"`     // pending table bound, default 100000
+	BindingTTL     time.Duration `yaml:"binding_ttl"`     // learned IMSI->peer binding lifetime, default 24h
+	// Sponsor optionally overrides Origin-Host/Origin-Realm on requests sent
+	// to the named peer. By default the originator's identity is preserved.
+	Sponsor map[string]Sponsor `yaml:"sponsor"`
+}
+
+// Sponsor is a per-peer Origin identity override; empty fields are kept.
+type Sponsor struct {
+	OriginHost  string `yaml:"origin_host"`
+	OriginRealm string `yaml:"origin_realm"`
 }
 
 // Limits bound untrusted connections. Zero values select the defaults below.
@@ -115,6 +133,18 @@ func (c *Config) Validate() error {
 	}
 	if lm := d.Limits; lm.MaxConnections < 0 || lm.HandshakeTimeout < 0 || lm.IdleTimeout < 0 || lm.FrameTimeout < 0 {
 		return errors.New("diameter.limits: values must not be negative")
+	}
+	if r := d.Routing; r.TransactionTTL < 0 || r.MaxPending < 0 || r.BindingTTL < 0 {
+		return errors.New("diameter.routing: values must not be negative")
+	}
+	for name := range d.Routing.Sponsor {
+		known := false
+		for _, p := range c.Peers {
+			known = known || p.Name == name
+		}
+		if !known {
+			return fmt.Errorf("diameter.routing.sponsor: unknown peer %q", name)
+		}
 	}
 	names := map[string]struct{}{}
 	for i, l := range d.Listeners {

@@ -119,6 +119,18 @@ func (m *Manager) Session(host string) (*Session, bool) {
 	return s, ok
 }
 
+// SessionByName returns the open session for a configured peer name.
+func (m *Manager) SessionByName(name string) (*Session, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range m.sessions {
+		if s.name == name {
+			return s, true
+		}
+	}
+	return nil, false
+}
+
 // register applies RFC 6733 §5.6.4 election. When a connection to the same
 // Origin-Host is already open, the connection initiated by the peer with the
 // higher Origin-Host wins; between two connections with the same role the

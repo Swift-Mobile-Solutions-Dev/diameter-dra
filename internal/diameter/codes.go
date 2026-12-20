@@ -16,8 +16,12 @@ const (
 
 	// S6a/S6d command codes.
 	CmdUpdateLocation     uint32 = 316
+	CmdCancelLocation     uint32 = 317
 	CmdAuthenticationInfo uint32 = 318
+	CmdInsertSubscriber   uint32 = 319
+	CmdDeleteSubscriber   uint32 = 320
 	CmdPurgeUE            uint32 = 321
+	CmdReset              uint32 = 322
 	CmdNotify             uint32 = 323
 
 	// Base AVP codes.
@@ -55,6 +59,7 @@ const (
 	ResultRealmNotServed  uint32 = 3003
 	ResultTooBusy         uint32 = 3004
 	ResultLoopDetected    uint32 = 3005
+	ResultAppUnsupported  uint32 = 3007
 	ResultUnknownPeer     uint32 = 3010
 	ResultNoCommonApp     uint32 = 5010
 	ResultMissingAVP      uint32 = 5005

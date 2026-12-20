@@ -43,6 +43,9 @@ func (m *Manager) newSession(c *transport.Conn, initiator bool, remote Capabilit
 // Remote returns the capabilities the peer advertised.
 func (s *Session) Remote() Capabilities { return s.remote }
 
+// Host returns the peer's Origin-Host from the capabilities exchange.
+func (s *Session) Host() string { return s.remote.Host }
+
 // Name returns the configured peer name.
 func (s *Session) Name() string { return s.name }
 
