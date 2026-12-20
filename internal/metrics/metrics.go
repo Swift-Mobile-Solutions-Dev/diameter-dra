@@ -109,6 +109,7 @@ type Metrics struct {
 	requests vec[cmdKey]
 	answers  vec[ansKey]
 	drops    vec[dropKey]
+	events   vec[eventKey]
 
 	hmu     sync.RWMutex
 	latency map[uint32]*hist
@@ -117,6 +118,10 @@ type Metrics struct {
 	// Both are read at scrape time and may be nil.
 	Pending func() int
 	Peers   func() []corepeer.Info
+	// Overload reports active OC-OLR reduction percentages by upstream peer;
+	// LocalOverloaded reports whether the DRA is itself emitting overload.
+	Overload        func() map[string]uint32
+	LocalOverloaded func() bool
 }
 
 // New returns an empty Metrics.
@@ -223,6 +228,7 @@ func (m *Metrics) Write(w io.Writer) {
 		fmt.Fprintf(w, "diameter_dra_security_drops_total{peer=\"%s\",reason=\"%s\"} %d\n", esc(k.peer), esc(k.reason), dr[k])
 	}
 	m.writeLatency(w)
+	m.writeEvents(w)
 	if m.Pending != nil {
 		head(w, "diameter_dra_pending_transactions", "gauge", "In-flight relayed transactions.")
 		fmt.Fprintf(w, "diameter_dra_pending_transactions %d\n", m.Pending())

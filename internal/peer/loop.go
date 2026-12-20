@@ -151,7 +151,7 @@ func (m *Manager) dispatch(s *Session, msg *diameter.Message) (done bool, err er
 
 // shutdown sends DPR and waits (bounded) for the DPA before closing.
 func (m *Manager) shutdown(s *Session, msgs <-chan *diameter.Message, errc <-chan error) error {
-	dpr := NewDPR(m.cfg.Local, diameter.DisconnectRebooting, m.nextID(), m.nextID())
+	dpr := NewDPR(m.cfg.Local, m.cause.Load(), m.nextID(), m.nextID())
 	if err := s.Send(dpr); err != nil {
 		return nil
 	}

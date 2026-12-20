@@ -24,10 +24,19 @@ type pending struct {
 	ingressHBH uint32
 	egress     string // peer name the request was sent to
 	start      time.Time
-	deadline   time.Time
+	hard       time.Time         // overall transaction deadline, shared by every attempt
+	deadline   time.Time         // deadline of the current attempt (<= hard)
 	req        *diameter.Message // header + Session-Id only, for synthesised answers
 	cmd        uint32
 	imsi       string
+
+	// Reroute state; owned by whichever goroutine took the entry from the table.
+	orig       *diameter.Message // original ingress request; nil when no alternative exists
+	rest       []Link            // untried candidates, best first
+	attempts   int               // upstream attempts made so far
+	maxAttempt int
+	attemptTO  time.Duration
+	ocIngress  bool // ingress advertised OC-Supported-Features
 }
 
 type shard struct {
@@ -57,8 +66,17 @@ func newTable(ttl time.Duration, maxPending int) *table {
 // add stores p under a fresh outbound Hop-by-Hop id. It returns false when
 // the table is full.
 func (t *table) add(p *pending, now time.Time) (uint32, bool) {
-	p.start = now
-	p.deadline = now.Add(t.ttl)
+	if p.start.IsZero() {
+		p.start = now
+		p.hard = now.Add(t.ttl)
+	}
+	p.deadline = p.hard
+	if p.attemptTO > 0 && len(p.rest) > 0 {
+		p.deadline = now.Add(p.attemptTO)
+		if p.deadline.After(p.hard) {
+			p.deadline = p.hard
+		}
+	}
 	for range 8 {
 		id := t.ids.Add(1)
 		s := &t.shards[id%numShards]
@@ -91,11 +109,15 @@ func (t *table) take(id uint32, from string) (*pending, bool) {
 	return p, true
 }
 
-func (t *table) remove(id uint32) {
+// remove deletes the entry for id and reports whether it was still present
+// (false means an answer or the sweeper already took it).
+func (t *table) remove(id uint32) bool {
 	s := &t.shards[id%numShards]
 	s.mu.Lock()
+	_, ok := s.m[id]
 	delete(s.m, id)
 	s.mu.Unlock()
+	return ok
 }
 
 // expire removes and returns every entry whose deadline has passed.
@@ -106,6 +128,23 @@ func (t *table) expire(now time.Time) []*pending {
 		s.mu.Lock()
 		for id, p := range s.m {
 			if !now.Before(p.deadline) {
+				out = append(out, p)
+				delete(s.m, id)
+			}
+		}
+		s.mu.Unlock()
+	}
+	return out
+}
+
+// takeEgress removes and returns every entry sent to the named peer.
+func (t *table) takeEgress(name string) []*pending {
+	var out []*pending
+	for i := range t.shards {
+		s := &t.shards[i]
+		s.mu.Lock()
+		for id, p := range s.m {
+			if p.egress == name {
 				out = append(out, p)
 				delete(s.m, id)
 			}

@@ -70,6 +70,10 @@ type Router struct {
 	bind *bindings
 	dir  atomic.Pointer[dirBox]
 	snap atomic.Pointer[compiled]
+	doic *doic
+	// draining makes the router refuse new requests with 3004 while still
+	// relaying answers for transactions already in flight.
+	draining atomic.Bool
 }
 
 // New returns a Router with defaults applied.
@@ -89,7 +93,34 @@ func New(o Options) *Router {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	return &Router{opt: o, tx: newTable(o.TTL, o.MaxPending), bind: newBindings(o.BindingTTL, o.MaxPending)}
+	return &Router{opt: o, tx: newTable(o.TTL, o.MaxPending), bind: newBindings(o.BindingTTL, o.MaxPending), doic: newDOIC(o.Now())}
+}
+
+// SetDraining switches drain mode: new application requests are answered with
+// DIAMETER_TOO_BUSY while in-flight transactions complete normally.
+func (r *Router) SetDraining(v bool) { r.draining.Store(v) }
+
+// Draining reports whether drain mode is on.
+func (r *Router) Draining() bool { return r.draining.Load() }
+
+// Drain enters drain mode and waits until no transaction is in flight or
+// timeout elapses, whichever comes first. Peer loops and the sweeper keep
+// running meanwhile, so answers are still relayed and stuck transactions are
+// still timed out or rerouted. It returns the number of transactions left.
+func (r *Router) Drain(timeout time.Duration) int {
+	r.SetDraining(true)
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for r.Pending() > 0 {
+		select {
+		case <-deadline.C:
+			return r.Pending()
+		case <-tick.C:
+		}
+	}
+	return 0
 }
 
 // SetDirectory installs the peer directory (set once the peer manager exists).
@@ -116,9 +147,12 @@ func (r *Router) Run(ctx context.Context) {
 func (r *Router) Sweep() {
 	now := r.opt.Now()
 	for _, p := range r.tx.expire(now) {
-		r.reply(p.ingress, p.req, diameter.ResultUnableToDeliver, "transaction timeout")
+		if !r.reroute(p, "timeout") {
+			r.replyPending(p, diameter.ResultUnableToDeliver, "transaction timeout")
+		}
 	}
 	r.bind.purge(now)
+	r.doic.rx.purge(now)
 }
 
 func (r *Router) table() *routeTable {
@@ -169,8 +203,15 @@ func isReverse(code uint32) bool {
 }
 
 func (r *Router) reply(to Link, req *diameter.Message, result uint32, msg string) {
+	r.replyOC(to, req, result, msg, requestSupportsDOIC(req))
+}
+
+// replyOC sends a locally generated error answer; ocSupported says whether the
+// request advertised DOIC so the answer may carry the DRA's overload report.
+func (r *Router) replyOC(to Link, req *diameter.Message, result uint32, msg string, ocSupported bool) {
 	r.opt.Metrics.Answer(to.Name(), req.Header.Code, result, true)
 	ans := diameter.ErrorAnswer(req, result, r.opt.LocalHost, r.opt.LocalRealm, msg)
+	r.decorateAnswer(ans, ocSupported)
 	if err := to.Send(ans); err != nil {
 		r.opt.Log.Debug("answer to ingress failed", "peer", to.Name(), "err", err)
 	}
@@ -179,6 +220,11 @@ func (r *Router) reply(to Link, req *diameter.Message, result uint32, msg string
 func (r *Router) handleRequest(in Link, m *diameter.Message) {
 	h := m.Header
 	r.opt.Metrics.Request(in.Name(), h.Code)
+	if r.draining.Load() {
+		r.opt.Metrics.Event(metrics.EventDrainRejected, in.Name(), "")
+		r.reply(in, m, diameter.ResultTooBusy, "draining")
+		return
+	}
 	tbl := r.table() // also refreshes the guard's limits
 	if g := r.opt.Guard; g != nil {
 		if v := g.Check(senderOf(in), m); !v.OK() {
@@ -211,15 +257,22 @@ func (r *Router) handleRequest(in Link, m *diameter.Message) {
 			r.reply(in, m, diameter.ResultMissingAVP, "User-Name required")
 			return
 		}
-		group, ok := tbl.lookupIMSI(imsi)
+		tiers, ok := tbl.lookupTiers(imsi)
 		if !ok {
 			r.reply(in, m, diameter.ResultRealmNotServed, "no route for IMSI")
 			return
 		}
-		cands = r.resolve(dir.d, group, in)
+		cands = r.resolveTiers(dir.d, tiers, in)
 	} else {
 		cands = r.reverseCandidates(dir.d, tbl, in, m, imsi)
 	}
+	kept, shed := r.applyLoss(cands)
+	if shed > 0 && len(kept) == 0 {
+		r.opt.Metrics.Event(metrics.EventShed, in.Name(), "")
+		r.reply(in, m, diameter.ResultTooBusy, "upstream overloaded")
+		return
+	}
+	cands = kept
 	r.forward(in, m, cands, tbl, imsi)
 }
 
@@ -269,23 +322,18 @@ func (r *Router) forward(in Link, m *diameter.Message, cands []Link, tbl *routeT
 		r.reply(in, m, diameter.ResultUnableToDeliver, "no healthy route")
 		return
 	}
-	p := &pending{ingress: in, ingressHBH: m.Header.HopByHop, req: leanRequest(m), cmd: m.Header.Code, imsi: imsi}
-	for _, out := range cands {
-		p.egress = out.Name()
-		id, ok := r.tx.add(p, r.opt.Now())
-		if !ok {
-			r.reply(in, m, diameter.ResultTooBusy, "pending table full")
-			return
-		}
-		msg := r.build(m, in, tbl.sponsor[out.Name()], id)
-		if err := out.Send(msg); err != nil {
-			r.tx.remove(id)
-			r.opt.Log.Debug("send to backend failed, trying next", "peer", out.Name(), "err", err)
-			continue
-		}
-		return
+	maxAttempts, attemptTO := r.retryParams()
+	p := &pending{
+		ingress: in, ingressHBH: m.Header.HopByHop, req: leanRequest(m), cmd: m.Header.Code, imsi: imsi,
+		ocIngress: requestSupportsDOIC(m),
+		orig:      m, rest: cands, maxAttempt: maxAttempts, attemptTO: attemptTO,
 	}
-	r.reply(in, m, diameter.ResultUnableToDeliver, "no healthy route")
+	switch r.dispatch(p, m, tbl) {
+	case dispatchFull:
+		r.reply(in, m, diameter.ResultTooBusy, "pending table full")
+	case dispatchExhausted:
+		r.reply(in, m, diameter.ResultUnableToDeliver, "no healthy route")
+	}
 }
 
 // build copies m for the next hop: new Hop-by-Hop id, End-to-End id and
@@ -295,8 +343,12 @@ func (r *Router) build(m *diameter.Message, in Link, sp config.Sponsor, hbh uint
 	out := &diameter.Message{Header: m.Header}
 	out.Header.HopByHop = hbh
 	out.AVPs = make([]diameter.AVP, 0, len(m.AVPs)+1)
+	_, doic := r.overloadConfig()
 	for _, a := range m.AVPs {
 		if !a.HasVendor() {
+			if doic && (a.Code == diameter.AVPOCSupportedFeatures || a.Code == diameter.AVPOCOLR) {
+				continue // this DRA terminates the DOIC leg; it re-advertises below
+			}
 			switch {
 			case a.Code == diameter.AVPOriginHost && sp.OriginHost != "":
 				a = diameter.NewDiameterIdentity(a.Code, a.Flags&^diameter.AVPFlagVendor, 0, sp.OriginHost)
@@ -307,6 +359,9 @@ func (r *Router) build(m *diameter.Message, in Link, sp config.Sponsor, hbh uint
 		out.AVPs = append(out.AVPs, a)
 	}
 	out.AVPs = append(out.AVPs, diameter.NewDiameterIdentity(diameter.AVPRouteRecord, diameter.AVPFlagMandatory, 0, in.Host()))
+	if doic {
+		out.AVPs = append(out.AVPs, diameter.NewOCSupportedFeatures(diameter.OCFeatureLossAlgorithm))
+	}
 	return out
 }
 
@@ -316,10 +371,16 @@ func (r *Router) handleAnswer(from Link, m *diameter.Message) {
 		r.opt.Log.Debug("unmatched answer dropped", "peer", from.Name(), "hbh", m.Header.HopByHop)
 		return
 	}
+	res, _ := resultCode(m)
 	if r.opt.Metrics != nil {
-		res, _ := resultCode(m)
 		r.opt.Metrics.Answer(from.Name(), p.cmd, res, false)
 		r.opt.Metrics.ObserveLatency(p.cmd, r.opt.Now().Sub(p.start))
+	}
+	r.noteOLR(from, m)
+	if res == diameter.ResultUnableToDeliver || res == diameter.ResultTooBusy {
+		if r.reroute(p, "answer_"+resultLabel(res)) {
+			return
+		}
 	}
 	if !m.Header.IsError() && resultOK(m) {
 		switch p.cmd {
@@ -335,6 +396,7 @@ func (r *Router) handleAnswer(from Link, m *diameter.Message) {
 	}
 	out := &diameter.Message{Header: m.Header, AVPs: m.AVPs}
 	out.Header.HopByHop = p.ingressHBH
+	r.decorateAnswer(out, p.ocIngress)
 	if err := p.ingress.Send(out); err != nil {
 		r.opt.Log.Debug("answer to ingress failed", "peer", p.ingress.Name(), "err", err)
 	}

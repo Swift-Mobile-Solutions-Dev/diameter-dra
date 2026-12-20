@@ -97,6 +97,7 @@ type dra struct {
 	adminPort int
 	logs      *syncBuffer
 	cmd       *exec.Cmd
+	exited    chan struct{} // closed when the process has exited
 }
 
 // startDRA renders the config for freshly chosen ports and launches the
@@ -126,6 +127,7 @@ func startDRA(t *testing.T, cfg func(diamPort, adminPort int) string) *dra {
 		t.Fatalf("start diameter-dra: %v", err)
 	}
 	exited := make(chan struct{})
+	d.exited = exited
 	go func() { _ = d.cmd.Wait(); close(exited) }()
 	t.Cleanup(func() {
 		_ = d.cmd.Process.Signal(syscall.SIGTERM)

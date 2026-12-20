@@ -46,6 +46,7 @@ type Server struct {
 	sem       chan struct{}
 	allow     atomic.Pointer[allowCache]
 	peers     atomic.Pointer[peer.Manager]
+	tlsr      *transport.TLSReloader // guarded by mu
 }
 
 // allowCache memoises the compiled allowlist for one config snapshot so the
@@ -142,19 +143,63 @@ func (s *Server) bind(cfg *config.Config, l config.Listener) (*transport.Listene
 	case "tcp":
 		return transport.ListenTCP(net.JoinHostPort(l.Addresses[0], strconv.Itoa(l.Port)))
 	case "tls":
-		var tc *tls.Config
-		tc, err := transport.ServerTLSConfig(transport.TLSFiles{
-			CertFile: cfg.Diameter.TLS.CertFile, KeyFile: cfg.Diameter.TLS.KeyFile, CAFile: cfg.Diameter.TLS.ClientCAFile,
-		})
+		rl, err := s.tlsReloader(cfg)
 		if err != nil {
 			return nil, err
 		}
-		return transport.ListenTLS(net.JoinHostPort(l.Addresses[0], strconv.Itoa(l.Port)), tc)
+		return transport.ListenTLS(net.JoinHostPort(l.Addresses[0], strconv.Itoa(l.Port)), rl.ServerConfig())
 	case "sctp":
 		return transport.ListenSCTP(l.Addresses, l.Port)
 	}
 	return nil, fmt.Errorf("unknown transport %q", l.Transport)
 }
+
+// tlsReloader returns the shared reloadable TLS material for tls listeners. It
+// follows the live config snapshot (so changed paths are honoured) and falls
+// back to cfg when no store is attached.
+func (s *Server) tlsReloader(cfg *config.Config) (*transport.TLSReloader, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tlsr != nil {
+		return s.tlsr, nil
+	}
+	r, err := transport.NewTLSReloader(func() transport.TLSFiles {
+		c := cfg
+		if s.store != nil {
+			if sn := s.store.Load(); sn != nil && sn.Value != nil {
+				c = sn.Value
+			}
+		}
+		t := c.Diameter.TLS
+		return transport.TLSFiles{CertFile: t.CertFile, KeyFile: t.KeyFile, CAFile: t.ClientCAFile}
+	})
+	if err != nil {
+		return nil, err
+	}
+	r.OnError = func(err error) { s.log.Error("tls reload failed, keeping previous certificate", "err", err) }
+	s.tlsr = r
+	return r, nil
+}
+
+// ReloadTLS re-reads the server certificate, key and client CA now (SIGHUP).
+// Established connections are unaffected; failures keep the previous material.
+func (s *Server) ReloadTLS() error {
+	s.mu.Lock()
+	r := s.tlsr
+	s.mu.Unlock()
+	if r == nil {
+		return nil
+	}
+	if err := r.Reload(); err != nil {
+		return err
+	}
+	s.log.Info("tls material reloaded")
+	return nil
+}
+
+// BeginDrain marks the server not ready (/readyz fails) while listeners and
+// peer connections stay up so in-flight transactions can finish.
+func (s *Server) BeginDrain() { s.ready.Store(false) }
 
 func (s *Server) accept(ctx context.Context, name string, ln *transport.Listener) {
 	defer s.wg.Done()

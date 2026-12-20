@@ -33,9 +33,45 @@ diameter:
     # peer_realms: {ipx-peer: [partner.example]}
     # peer_ips: {ipx-peer: [192.0.2.0/24]}
   tls:
+    # Re-read on SIGHUP and whenever the files change; existing connections
+    # are kept, a bad PEM keeps the previous material.
     cert_file: /etc/diameter-dra/tls/server.pem
     key_file: /etc/diameter-dra/tls/server.key
     client_ca_file: /etc/diameter-dra/tls/ca.pem # present => mTLS required
+
+  # Graceful SIGTERM/SIGINT drain: /readyz fails, new requests get 3004, and
+  # in-flight transactions finish (up to this long) before DPR is sent.
+  drain_timeout: 10s # default
+
+  # Optional: peers the DRA dials itself (names from `peers` below). Added,
+  # removed and changed entries are reconciled on config hot-reload.
+  # outbound_peers:
+  #   - peer: hss-1
+  #     transport: sctp # sctp | tcp | tls
+  #     addresses: [203.0.113.10, 198.51.100.20] # sctp: one multi-homed association; tcp/tls: tried in order
+  #     port: 3868
+  #     local_addresses: [192.0.2.10, 198.51.100.10] # optional, sctp only (sctp_bindx)
+  #   - peer: hss-2
+  #     transport: tls
+  #     addresses: [203.0.113.11]
+  #     port: 5868
+  #     tls:
+  #       server_name: hss-2.example.org
+  #       cert_file: /etc/diameter-dra/tls/client.pem # optional, mTLS
+  #       key_file: /etc/diameter-dra/tls/client.key
+  #       ca_file: /etc/diameter-dra/tls/hss-ca.pem
+
+  # Optional relay tuning.
+  # routing:
+  #   transaction_ttl: 10s
+  #   weights: {hss-1: 3, hss-2: 1} # equal-priority targets share load 3:1; 0 = standby; lower priorities stay failover
+  #   attempt_timeout: 3s # per-attempt timeout before rerouting (default transaction_ttl/3)
+  #   max_attempts: 3 # upstream attempts per request (default 3)
+  #   overload: # RFC 7683 DOIC, loss algorithm
+  #     enabled: true
+  #     report_threshold: 0.8 # pending-table utilisation that triggers our own OC-OLR
+  #     reduction_percent: 20
+  #     validity_seconds: 30
 
 admin:
   listen: 127.0.0.1:9090 # /healthz /readyz /metrics

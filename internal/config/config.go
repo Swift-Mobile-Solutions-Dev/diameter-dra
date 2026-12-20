@@ -33,6 +33,11 @@ type Diameter struct {
 	Limits      Limits     `yaml:"limits"`
 	Routing     Routing    `yaml:"routing"`
 	Security    Security   `yaml:"security"`
+	// Outbound lists peers the DRA dials itself; reconciled on hot reload.
+	Outbound []OutboundPeer `yaml:"outbound_peers"`
+	// DrainTimeout bounds the SIGTERM drain of in-flight transactions
+	// (default 10s). Read at shutdown.
+	DrainTimeout time.Duration `yaml:"drain_timeout"`
 }
 
 // Routing tunes the relay engine. Transaction settings are read at startup;
@@ -44,6 +49,17 @@ type Routing struct {
 	// Sponsor optionally overrides Origin-Host/Origin-Realm on requests sent
 	// to the named peer. By default the originator's identity is preserved.
 	Sponsor map[string]Sponsor `yaml:"sponsor"`
+	// Weights sets a weighted round-robin weight (default 1; 0 keeps the peer
+	// as standby within its priority tier) per peer name. Equal-priority
+	// route targets share load active-active; lower tiers stay failover.
+	Weights map[string]int `yaml:"weights"`
+	// AttemptTimeout bounds one upstream attempt before rerouting to the next
+	// candidate (default transaction_ttl/3). Follows hot reloads.
+	AttemptTimeout time.Duration `yaml:"attempt_timeout"`
+	// MaxAttempts bounds upstream attempts per request (default 3).
+	MaxAttempts int `yaml:"max_attempts"`
+	// Overload configures RFC 7683 DOIC.
+	Overload Overload `yaml:"overload"`
 }
 
 // Sponsor is a per-peer Origin identity override; empty fields are kept.
@@ -148,6 +164,9 @@ func (c *Config) Validate() error {
 		}
 	}
 	if err := c.validateSecurity(); err != nil {
+		return err
+	}
+	if err := c.validateCarrier(); err != nil {
 		return err
 	}
 	names := map[string]struct{}{}
