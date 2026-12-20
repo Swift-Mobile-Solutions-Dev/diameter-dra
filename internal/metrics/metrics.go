@@ -51,6 +51,40 @@ func (v *vec[K]) snapshot() map[K]uint64 {
 	return out
 }
 
+// otherLabel is the sentinel (rendered as "other") that collapses peer-supplied
+// command codes and Result-Codes outside the known sets, keeping label
+// cardinality bounded.
+const otherLabel = ^uint32(0)
+
+var knownResults = map[uint32]bool{
+	1001: true, 2001: true, 2002: true,
+	3001: true, 3002: true, 3003: true, 3004: true, 3005: true, 3006: true, 3007: true, 3008: true, 3009: true, 3010: true,
+	4001: true, 4002: true, 4181: true, 4182: true,
+	5001: true, 5002: true, 5003: true, 5004: true, 5005: true, 5006: true, 5007: true, 5008: true, 5012: true,
+	5420: true, 5421: true, 5422: true, 5423: true,
+}
+
+func normCmd(c uint32) uint32 {
+	if c >= 316 && c <= 324 {
+		return c
+	}
+	return otherLabel
+}
+
+func normResult(r uint32) uint32 {
+	if knownResults[r] {
+		return r
+	}
+	return otherLabel
+}
+
+func label(v uint32) string {
+	if v == otherLabel {
+		return "other"
+	}
+	return strconv.FormatUint(uint64(v), 10)
+}
+
 type cmdKey struct {
 	peer string
 	cmd  uint32
@@ -91,7 +125,7 @@ func New() *Metrics { return &Metrics{latency: map[uint32]*hist{}} }
 // Request counts a request received from peer.
 func (m *Metrics) Request(peer string, cmd uint32) {
 	if m != nil {
-		m.requests.inc(cmdKey{peer, cmd})
+		m.requests.inc(cmdKey{peer, normCmd(cmd)})
 	}
 }
 
@@ -99,7 +133,7 @@ func (m *Metrics) Request(peer string, cmd uint32) {
 // answers the DRA generated itself rather than relayed from a backend.
 func (m *Metrics) Answer(peer string, cmd, result uint32, local bool) {
 	if m != nil {
-		m.answers.inc(ansKey{peer, cmd, result, local})
+		m.answers.inc(ansKey{peer, normCmd(cmd), normResult(result), local})
 	}
 }
 
@@ -115,6 +149,7 @@ func (m *Metrics) ObserveLatency(cmd uint32, d time.Duration) {
 	if m == nil {
 		return
 	}
+	cmd = normCmd(cmd)
 	m.hmu.RLock()
 	h := m.latency[cmd]
 	m.hmu.RUnlock()
@@ -159,7 +194,7 @@ func (m *Metrics) Write(w io.Writer) {
 	head(w, "diameter_dra_requests_total", "counter", "Requests received, by peer and command code.")
 	rq := m.requests.snapshot()
 	for _, k := range sortedKeys(rq, func(a, b cmdKey) bool { return a.peer < b.peer || a.peer == b.peer && a.cmd < b.cmd }) {
-		fmt.Fprintf(w, "diameter_dra_requests_total{peer=\"%s\",command=\"%d\"} %d\n", esc(k.peer), k.cmd, rq[k])
+		fmt.Fprintf(w, "diameter_dra_requests_total{peer=\"%s\",command=\"%s\"} %d\n", esc(k.peer), label(k.cmd), rq[k])
 	}
 	head(w, "diameter_dra_answers_total", "counter", "Answers by peer, command code, Result-Code and source (local or relay).")
 	an := m.answers.snapshot()
@@ -179,8 +214,8 @@ func (m *Metrics) Write(w io.Writer) {
 		if k.local {
 			src = "local"
 		}
-		fmt.Fprintf(w, "diameter_dra_answers_total{peer=\"%s\",command=\"%d\",result=\"%d\",source=\"%s\"} %d\n",
-			esc(k.peer), k.cmd, k.result, src, an[k])
+		fmt.Fprintf(w, "diameter_dra_answers_total{peer=\"%s\",command=\"%s\",result=\"%s\",source=\"%s\"} %d\n",
+			esc(k.peer), label(k.cmd), label(k.result), src, an[k])
 	}
 	head(w, "diameter_dra_security_drops_total", "counter", "Requests refused by security checks (including rate limits).")
 	dr := m.drops.snapshot()
@@ -213,13 +248,13 @@ func (m *Metrics) writeLatency(w io.Writer) {
 		var cum uint64
 		for i, le := range latencyBuckets {
 			cum += h.counts[i].Load()
-			fmt.Fprintf(w, "diameter_dra_transaction_duration_seconds_bucket{command=\"%d\",le=\"%s\"} %d\n",
-				c, strconv.FormatFloat(le, 'g', -1, 64), cum)
+			fmt.Fprintf(w, "diameter_dra_transaction_duration_seconds_bucket{command=\"%s\",le=\"%s\"} %d\n",
+				label(c), strconv.FormatFloat(le, 'g', -1, 64), cum)
 		}
 		cum += h.counts[len(latencyBuckets)].Load()
-		fmt.Fprintf(w, "diameter_dra_transaction_duration_seconds_bucket{command=\"%d\",le=\"+Inf\"} %d\n", c, cum)
-		fmt.Fprintf(w, "diameter_dra_transaction_duration_seconds_sum{command=\"%d\"} %g\n", c, time.Duration(h.sumNs.Load()).Seconds())
-		fmt.Fprintf(w, "diameter_dra_transaction_duration_seconds_count{command=\"%d\"} %d\n", c, cum)
+		fmt.Fprintf(w, "diameter_dra_transaction_duration_seconds_bucket{command=\"%s\",le=\"+Inf\"} %d\n", label(c), cum)
+		fmt.Fprintf(w, "diameter_dra_transaction_duration_seconds_sum{command=\"%s\"} %g\n", label(c), time.Duration(h.sumNs.Load()).Seconds())
+		fmt.Fprintf(w, "diameter_dra_transaction_duration_seconds_count{command=\"%s\"} %d\n", label(c), cum)
 	}
 }
 
