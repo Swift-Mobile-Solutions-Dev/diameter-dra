@@ -27,6 +27,8 @@ type Conn struct {
 	nc  net.Conn
 	br  *bufio.Reader
 	wmu sync.Mutex
+
+	wtimeout atomic.Int64 // time.Duration; 0 = no write deadline
 }
 
 // NewConn wraps a stream (or SCTP one-to-one) connection with Diameter framing.
@@ -126,11 +128,39 @@ func (c *Conn) Read() (*diameter.Message, error) {
 	return m, nil
 }
 
+// SetWriteTimeout bounds every subsequent write: a peer that stops reading
+// cannot block the writer for longer than d. Zero disables the bound.
+func (c *Conn) SetWriteTimeout(d time.Duration) { c.wtimeout.Store(int64(d)) }
+
 // WriteMessage writes one pre-encoded message atomically w.r.t. other writers.
+// When a write timeout is set and expires the connection is unusable (the
+// frame may be partially written) and the caller should close it.
 func (c *Conn) WriteMessage(raw []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	_, err := c.nc.Write(raw)
+	d := time.Duration(c.wtimeout.Load())
+	if d <= 0 {
+		_, err := c.nc.Write(raw)
+		return err
+	}
+	var fired atomic.Bool
+	err := c.nc.SetWriteDeadline(time.Now().Add(d))
+	if err == nil {
+		defer func() { _ = c.nc.SetWriteDeadline(time.Time{}) }()
+	} else if errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, errors.ErrUnsupported) {
+		// No native deadline (SCTP): close the connection if the write stalls.
+		t := time.AfterFunc(d, func() {
+			fired.Store(true)
+			_ = c.nc.Close()
+		})
+		defer t.Stop()
+	} else {
+		return err
+	}
+	_, err = c.nc.Write(raw)
+	if err != nil && fired.Load() {
+		err = fmt.Errorf("transport: write timeout: %w", os.ErrDeadlineExceeded)
+	}
 	return err
 }
 

@@ -80,11 +80,31 @@ func NewCER(local Capabilities, hopByHop, endToEnd uint32) *diameter.Message {
 	}
 }
 
+// MissingAVPError reports which mandatory AVP was absent so the CEA can carry
+// it in a Failed-AVP. It matches ErrMissingAVP via errors.Is.
+type MissingAVPError struct {
+	Code uint32
+	Name string
+}
+
+func (e *MissingAVPError) Error() string {
+	return fmt.Sprintf("%s: %s (code %d)", ErrMissingAVP, e.Name, e.Code)
+}
+
+func (e *MissingAVPError) Is(target error) bool { return target == ErrMissingAVP }
+
+// FailedAVP builds a Failed-AVP (RFC 6733 §7.5) naming an absent AVP.
+func FailedAVP(code uint32) diameter.AVP {
+	return diameter.NewGrouped(diameter.AVPFailedAVP, diameter.AVPFlagMandatory, 0,
+		diameter.AVP{Code: code, Flags: diameter.AVPFlagMandatory})
+}
+
 // NewCEA builds a Capabilities-Exchange-Answer to req. Non-success answers
-// carry the E bit and no capabilities beyond the origin identity.
-func NewCEA(req *diameter.Message, local Capabilities, result uint32) *diameter.Message {
+// carry no capabilities beyond the origin identity; only 3xxx results take the
+// E bit. Extra AVPs (e.g. Failed-AVP) are appended to non-success answers.
+func NewCEA(req *diameter.Message, local Capabilities, result uint32, extra ...diameter.AVP) *diameter.Message {
 	if result != diameter.ResultSuccess {
-		return diameter.ErrorAnswer(req, result, local.Host, local.Realm, "")
+		return diameter.ErrorAnswer(req, result, local.Host, local.Realm, "", extra...)
 	}
 	ans := diameter.NewAnswer(req, result, local.Host, local.Realm)
 	// NewAnswer already added Result-Code and origin; add the remainder.
@@ -100,7 +120,7 @@ func ParseCapabilities(m *diameter.Message) (Capabilities, error) {
 	get := func(code uint32) (diameter.AVP, error) {
 		a, ok := m.Find(code, 0)
 		if !ok {
-			return a, fmt.Errorf("%w: code %d", ErrMissingAVP, code)
+			return a, &MissingAVPError{Code: code, Name: fmt.Sprintf("code %d", code)}
 		}
 		return a, nil
 	}
@@ -131,7 +151,7 @@ func ParseCapabilities(m *diameter.Message) (Capabilities, error) {
 	}
 	ips := m.FindAll(diameter.AVPHostIPAddress, 0)
 	if len(ips) == 0 {
-		return c, fmt.Errorf("%w: Host-IP-Address", ErrMissingAVP)
+		return c, &MissingAVPError{Code: diameter.AVPHostIPAddress, Name: "Host-IP-Address"}
 	}
 	for _, ia := range ips {
 		ip, err := ia.Address()

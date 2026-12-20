@@ -28,6 +28,19 @@ func (m *Manager) run(ctx context.Context, s *Session) error {
 	errc := make(chan error, 1)
 	done := make(chan struct{})
 	defer close(done)
+	// Backstop: once ctx is cancelled, force the connection closed if the
+	// graceful DPR/DPA exchange has not finished within DPRTimeout (plus one
+	// write timeout), so a stalled peer can never pin this goroutine.
+	stopBackstop := context.AfterFunc(ctx, func() {
+		t := time.NewTimer(m.cfg.DPRTimeout + m.cfg.FrameTimeout)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			_ = s.conn.Close()
+		case <-done:
+		}
+	})
+	defer stopBackstop()
 	go func() {
 		for {
 			raw, err := s.conn.ReadMessageTimeout(0, m.cfg.FrameTimeout)

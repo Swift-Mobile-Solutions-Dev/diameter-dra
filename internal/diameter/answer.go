@@ -2,16 +2,25 @@ package diameter
 
 import "strings"
 
-// ErrorAnswer builds a protocol-error answer (RFC 6733 §7.2) for req: the E
-// bit is set, the R bit cleared, and the command code, Application-Id,
-// Hop-by-Hop and End-to-End identifiers are copied from the request. The
-// Session-Id (when present) is echoed. errMsg is optional.
-func ErrorAnswer(req *Message, result uint32, originHost, originRealm, errMsg string) *Message {
+// IsProtocolError reports whether result is a 3xxx protocol error, the only
+// class that takes the E bit (RFC 6733 §7.1.5).
+func IsProtocolError(result uint32) bool { return result >= 3000 && result < 4000 }
+
+// ErrorAnswer builds an error answer for req: the R bit is cleared and the
+// command code, Application-Id, Hop-by-Hop and End-to-End identifiers are
+// copied from the request. The E bit is set only for 3xxx protocol errors
+// (RFC 6733 §7.1.5); 5xxx permanent failures are ordinary answers. The
+// Session-Id (when present) is echoed. errMsg is optional; extra AVPs (for
+// example Failed-AVP) are appended.
+func ErrorAnswer(req *Message, result uint32, originHost, originRealm, errMsg string, extra ...AVP) *Message {
 	ans := NewAnswer(req, result, originHost, originRealm)
-	ans.Header.Flags |= FlagError
+	if IsProtocolError(result) {
+		ans.Header.Flags |= FlagError
+	}
 	if errMsg != "" {
 		ans.AVPs = append(ans.AVPs, NewUTF8String(AVPErrorMessage, 0, 0, errMsg))
 	}
+	ans.AVPs = append(ans.AVPs, extra...)
 	return ans
 }
 

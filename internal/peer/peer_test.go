@@ -39,7 +39,11 @@ func authFor(t *testing.T, realm, name string) Authorizer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return NewAuthorizer(l, []core.Peer{{Name: name, Realm: realm}})
+	host := draHost
+	if realm == hssRealm {
+		host = hssHost
+	}
+	return NewAuthorizer(l, []core.Peer{{Name: name, Realm: realm, Address: host + ":3868"}})
 }
 
 func newMgr(t *testing.T, local Capabilities, peerRealm, peerName string, mut func(*Config)) (*Manager, *corepeer.Registry) {
@@ -274,6 +278,9 @@ func TestNoCommonApplication(t *testing.T) {
 	if rc, _ := resultCode(ans); rc != diameter.ResultNoCommonApp {
 		t.Fatalf("rc=%d want 5010", rc)
 	}
+	if ans.Header.IsError() {
+		t.Fatal("E bit must be clear for 5xxx (RFC 6733 §7.1.5)")
+	}
 }
 
 func TestCERMissingAVP(t *testing.T) {
@@ -289,6 +296,17 @@ func TestCERMissingAVP(t *testing.T) {
 	}
 	if rc, _ := resultCode(ans); rc != diameter.ResultMissingAVP {
 		t.Fatalf("rc=%d want 5005", rc)
+	}
+	if ans.Header.IsError() {
+		t.Fatal("E bit must be clear for 5xxx (RFC 6733 §7.1.5)")
+	}
+	fa, ok := ans.Find(diameter.AVPFailedAVP, 0)
+	if !ok {
+		t.Fatal("5005 CEA must carry Failed-AVP")
+	}
+	kids, err := fa.Grouped()
+	if err != nil || len(kids) != 1 || kids[0].Code != diameter.AVPVendorID {
+		t.Fatalf("Failed-AVP should name Vendor-Id, got %+v err=%v", kids, err)
 	}
 }
 
@@ -446,6 +464,7 @@ func TestErrorAnswerCodes(t *testing.T) {
 	for _, rc := range []uint32{
 		diameter.ResultUnableToDeliver, diameter.ResultRealmNotServed,
 		diameter.ResultTooBusy, diameter.ResultLoopDetected,
+		diameter.ResultMissingAVP, diameter.ResultNoCommonApp, diameter.ResultUnableToComply,
 	} {
 		ans := diameter.ErrorAnswer(req, rc, draHost, draRealm, "test")
 		raw, err := ans.Encode()
@@ -456,7 +475,7 @@ func TestErrorAnswerCodes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if dec.Header.IsRequest() || !dec.Header.IsError() || dec.Header.HopByHop != 77 || dec.Header.EndToEnd != 88 {
+		if dec.Header.IsRequest() || dec.Header.IsError() != diameter.IsProtocolError(rc) || dec.Header.HopByHop != 77 || dec.Header.EndToEnd != 88 {
 			t.Fatalf("rc %d: bad header %+v", rc, dec.Header)
 		}
 		a, _ := dec.Find(diameter.AVPResultCode, 0)
@@ -479,6 +498,114 @@ func TestStoreAuthorizerFailsClosed(t *testing.T) {
 	}
 	if _, ok := DenyAll(hssHost, hssRealm); ok {
 		t.Fatal("DenyAll must deny")
+	}
+}
+
+func TestHostSpoofingWithinAllowedRealmRejected(t *testing.T) {
+	hss, reg := newMgr(t, hssCaps, draRealm, "dra-1", nil)
+	spoof := S6aCapabilities("attacker."+draRealm, draRealm, netip.MustParseAddr("198.51.100.7"))
+	c, s := pipePair()
+	errc := make(chan error, 1)
+	go func() { errc <- hss.Serve(context.Background(), s) }()
+	if err := c.Write(NewCER(spoof, 1, 2)); err != nil {
+		t.Fatal(err)
+	}
+	ans, err := c.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rc, _ := resultCode(ans); rc != diameter.ResultUnknownPeer || !ans.Header.IsError() {
+		t.Fatalf("want E-bit 3010, got rc=%d", rc)
+	}
+	if err := <-errc; !errors.Is(err, ErrUnknownPeer) {
+		t.Fatalf("Serve err = %v", err)
+	}
+	if len(reg.List()) != 0 {
+		t.Fatal("spoofed host must not create a registry entry")
+	}
+}
+
+func TestAuthorizerBindsHostAndRealm(t *testing.T) {
+	a := authFor(t, draRealm, "dra-1")
+	if n, ok := a(draHost, draRealm); !ok || n != "dra-1" {
+		t.Fatalf("configured host denied: %q %v", n, ok)
+	}
+	if _, ok := a("other."+draRealm, draRealm); ok {
+		t.Fatal("unconfigured host in allowed realm must be denied")
+	}
+	if _, ok := a(draHost, evilRealm); ok {
+		t.Fatal("realm off the allowlist must be denied")
+	}
+}
+
+func TestSpoofedHostCannotEvictSession(t *testing.T) {
+	m := NewManager(Config{Local: hssCaps, Log: quiet})
+	rc := Capabilities{Host: draHost, Realm: draRealm}
+	old := m.newSession(nil, false, rc, "dra-1")
+	old.remoteIP = netip.MustParseAddr("192.0.2.10")
+	imp := m.newSession(nil, false, rc, "dra-1")
+	imp.remoteIP = netip.MustParseAddr("198.51.100.99")
+	if !m.register(old) {
+		t.Fatal("first connection must open")
+	}
+	if m.register(imp) {
+		t.Fatal("same-role connection from another source must not replace the session")
+	}
+	select {
+	case <-old.killed:
+		t.Fatal("legitimate session was evicted")
+	default:
+	}
+	again := m.newSession(nil, false, rc, "dra-1")
+	again.remoteIP = old.remoteIP
+	if !m.register(again) {
+		t.Fatal("same-source reconnect should replace stale session")
+	}
+}
+
+// The far end of each pipe is never read, so writes block until the write
+// deadline fires.
+func TestNonReadingPeerCannotStallLoop(t *testing.T) {
+	dra, _ := newMgr(t, draCaps, hssRealm, "hss-1", func(c *Config) {
+		c.Tw = 10 * time.Millisecond
+		c.FrameTimeout = 50 * time.Millisecond
+		c.DPRTimeout = 50 * time.Millisecond
+	})
+	c, far := pipePair()
+	defer far.Close()
+	sess := dra.newSession(c, true, hssCaps, "hss-1")
+	if !dra.register(sess) {
+		t.Fatal("register")
+	}
+	c.SetWriteTimeout(dra.cfg.FrameTimeout)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- dra.run(ctx, sess) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected a write timeout error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("run stalled on a non-reading peer (DWR)")
+	}
+
+	// Shutdown path: the DPR write must also be bounded.
+	dra.cfg.Tw = time.Minute
+	c2, far2 := pipePair()
+	defer far2.Close()
+	sess2 := dra.newSession(c2, true, hssCaps, "hss-2")
+	c2.SetWriteTimeout(dra.cfg.FrameTimeout)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan error, 1)
+	go func() { done2 <- dra.run(ctx2, sess2) }()
+	time.Sleep(20 * time.Millisecond)
+	cancel2()
+	select {
+	case <-done2:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown stalled on a non-reading peer (DPR)")
 	}
 }
 

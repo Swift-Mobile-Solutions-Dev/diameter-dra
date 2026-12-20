@@ -122,12 +122,17 @@ func (m *Manager) Session(host string) (*Session, bool) {
 // register applies RFC 6733 §5.6.4 election. When a connection to the same
 // Origin-Host is already open, the connection initiated by the peer with the
 // higher Origin-Host wins; between two connections with the same role the
-// newer one wins (the older is presumed stale). It reports whether s may open.
+// newer one wins (the older is presumed stale) but only when it comes from the
+// same source address, so a different host cannot evict an established
+// session. It reports whether s may open.
 func (m *Manager) register(s *Session) bool {
 	key := strings.ToLower(s.remote.Host)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if old, ok := m.sessions[key]; ok {
+		if s.remoteIP.IsValid() && old.remoteIP.IsValid() && s.remoteIP != old.remoteIP {
+			return false
+		}
 		localHigher := strings.ToLower(m.cfg.Local.Host) > key
 		if s.initiator != old.initiator && s.initiator != localHigher {
 			return false
@@ -160,6 +165,8 @@ func (m *Manager) unregister(s *Session) {
 // always closes c. A nil error means a clean DPR/DPA or local shutdown.
 func (m *Manager) Serve(ctx context.Context, c *transport.Conn) error {
 	defer c.Close()
+	// Bound every write, including the CEA to a not-yet-authorised peer.
+	c.SetWriteTimeout(m.cfg.FrameTimeout)
 	s, err := m.acceptHandshake(c)
 	if err != nil {
 		return err
@@ -204,6 +211,7 @@ func (m *Manager) connectOnce(ctx context.Context, name string, dial func(contex
 		return false, err
 	}
 	defer c.Close()
+	c.SetWriteTimeout(m.cfg.FrameTimeout)
 	s, err := m.initiateHandshake(c, name)
 	if err != nil {
 		return false, err

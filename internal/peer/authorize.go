@@ -1,6 +1,7 @@
 package peer
 
 import (
+	"net"
 	"strings"
 	"sync/atomic"
 
@@ -17,25 +18,38 @@ type Authorizer func(host, realm string) (name string, ok bool)
 // DenyAll is the fail-closed default.
 func DenyAll(string, string) (string, bool) { return "", false }
 
+func norm(s string) string { return strings.ToLower(strings.TrimSuffix(s, ".")) }
+
 // NewAuthorizer builds an Authorizer from an allowlist and the configured
-// peers. The Origin-Realm must be on the allowlist and the Origin-Host must
-// be non-empty. When a configured peer declares that realm its name is
-// reported, otherwise the Origin-Host is used.
+// peers. A peer is authorised only when its Origin-Realm is on the allowlist
+// AND its Origin-Host matches a configured peer (the host of the peer's
+// address, or its name) whose realm, if declared, equals the Origin-Realm.
+// Hosts that are not configured are rejected, so a peer in an allowed realm
+// cannot impersonate another peer's Origin-Host. The configured peer name is
+// returned for health reporting.
 func NewAuthorizer(list *allowlist.List, peers []core.Peer) Authorizer {
-	byRealm := make(map[string]string, len(peers))
+	type entry struct{ name, realm string }
+	byHost := make(map[string]entry, 2*len(peers))
 	for _, p := range peers {
-		if p.Realm != "" {
-			byRealm[strings.ToLower(strings.TrimSuffix(p.Realm, "."))] = p.Name
+		e := entry{name: p.Name, realm: norm(p.Realm)}
+		if p.Name != "" {
+			byHost[norm(p.Name)] = e
+		}
+		if h, _, err := net.SplitHostPort(p.Address); err == nil && h != "" {
+			byHost[norm(h)] = e
+		} else if p.Address != "" {
+			byHost[norm(p.Address)] = e
 		}
 	}
 	return func(host, realm string) (string, bool) {
 		if host == "" || !list.AllowRealm(realm) {
 			return "", false
 		}
-		if n, ok := byRealm[strings.ToLower(strings.TrimSuffix(realm, "."))]; ok {
-			return n, true
+		e, ok := byHost[norm(host)]
+		if !ok || e.name == "" || (e.realm != "" && e.realm != norm(realm)) {
+			return "", false
 		}
-		return host, true
+		return e.name, true
 	}
 }
 

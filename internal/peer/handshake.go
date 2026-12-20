@@ -3,6 +3,7 @@ package peer
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"sync"
 
@@ -26,10 +27,17 @@ type Session struct {
 	name      string
 	killed    chan struct{}
 	killOnce  sync.Once
+	remoteIP  netip.Addr // transport source address; invalid when unknown
 }
 
 func (m *Manager) newSession(c *transport.Conn, initiator bool, remote Capabilities, name string) *Session {
-	return &Session{m: m, conn: c, initiator: initiator, remote: remote, name: name, killed: make(chan struct{})}
+	s := &Session{m: m, conn: c, initiator: initiator, remote: remote, name: name, killed: make(chan struct{})}
+	if c != nil {
+		if ap, err := netip.ParseAddrPort(c.RemoteAddr().String()); err == nil {
+			s.remoteIP = ap.Addr().Unmap()
+		}
+	}
+	return s
 }
 
 // Remote returns the capabilities the peer advertised.
@@ -77,7 +85,12 @@ func (m *Manager) acceptHandshake(c *transport.Conn) (*Session, error) {
 	remote, err := ParseCapabilities(req)
 	if err != nil {
 		m.Rejected.Add(1)
-		_ = c.Write(NewCEA(req, local, diameter.ResultMissingAVP))
+		var extra []diameter.AVP
+		var mae *MissingAVPError
+		if errors.As(err, &mae) {
+			extra = append(extra, FailedAVP(mae.Code))
+		}
+		_ = c.Write(NewCEA(req, local, diameter.ResultMissingAVP, extra...))
 		return nil, err
 	}
 	name, ok := m.cfg.Authorize(remote.Host, remote.Realm)
